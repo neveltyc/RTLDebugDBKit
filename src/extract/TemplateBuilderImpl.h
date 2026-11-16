@@ -229,9 +229,6 @@ private:
         int32_t curProc = -1;      // procedure of statements being created
         int32_t curCallSite = -1;  // the call-site body walk in force (-1 = top)
         int32_t curScope = 0;
-        int64_t targetOrdinal = 0; // per-stmt ordinals
-        int64_t operandOrdinal = 0;
-        int64_t exprOrdinal = 0;
         /// Next ordinal for a synthesised `$def$n` segment, per scope index.
         /// One counter for anonymous gates and unnamed instantiations alike:
         /// they are siblings in the tree, and one sequence per scope makes

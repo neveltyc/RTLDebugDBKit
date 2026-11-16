@@ -38,6 +38,10 @@ module callsite_top(input logic g1, input logic g2,
     task automatic tie(input logic [7:0] v);
         s = s | v;
     endtask
+    function automatic logic [7:0] inv(input logic [7:0] v);
+        return ~v;
+    endfunction
+    logic [7:0] pair_r;
     always_comb begin
         r = 8'h00;
         s = 8'h00;
@@ -46,5 +50,6 @@ module callsite_top(input logic g1, input logic g2,
         if (pick(c)) s = c;    // call site 3: call in a control expression
         store(a, w);           // an output actual: w is written by the call
         tie(8'h5A);            // a constant actual: the formal is tied off
+        pair_r = inv(a) ^ inv(b);
     end
 endmodule

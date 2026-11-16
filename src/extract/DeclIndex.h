@@ -80,7 +80,7 @@ public:
             s = owner.getParentScope();
         }
         TplNet net;
-        net.scope = 0;
+        net.scope = scopeForSymbol(sym);
         net.name = std::move(rel);
         net.declKind = declarationKindOf(sym);
         net.dataTypeId = writer.internDataType(typeOf(sym));

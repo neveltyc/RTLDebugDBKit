@@ -34,6 +34,10 @@
 // (`alias {a, b} = c;` is the same class of name recovery and lives in
 // aliascat.sv, which Verilator cannot lint.)
 
+package \pkg.1 ;
+    logic [7:0] \var.1 ;
+endpackage
+
 module naming_leaf; logic v; endmodule
 
 module naming (input logic [1:0] ia, ib, output logic [1:0] o,
@@ -50,15 +54,18 @@ module naming (input logic [1:0] ia, ib, output logic [1:0] o,
 
     genvar i;
     for (i = 0; i < 2; i = i + 1) begin : g
+        function automatic logic gf(input logic x);
+            return x;
+        endfunction
         wire w = ia[i] & ib[i];   // must be filed under g[i], not the instance
         wire z;
         alias z = w;              // likewise
-        assign o[i] = z;
+        assign o[i] = gf(z);
     end
 
     if (1) begin : \gn.1          // an escaped generate label is a segment too
         wire gw = ia[0] ^ ib[0];
     end
 
-    wire ev = \u.1 .v;            // a reference path keeps the terminator
+    wire ev = \u.1 .v ^ \pkg.1 ::\var.1 [0]; // a reference path keeps the terminator
 endmodule

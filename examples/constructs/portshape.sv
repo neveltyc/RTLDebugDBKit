@@ -25,16 +25,19 @@ module portshape_mp (.p({hi, lo}), y);
     assign y = ^{hi, lo};
 endmodule
 
-// Two ports with no external name, each a select of a wider net.
-module portshape_anon (a[1:0], b[1:0], z);
+// Two ports with no external name, each a select of a wider net, plus a
+// MultiPort whose own member is a part-select.
+module portshape_anon (a[1:0], b[1:0], .ps({c[1:0], d}), z);
     input  [3:0] a;
     input  [3:0] b;
+    input  [3:0] c;
+    input  [1:0] d;
     output z;
-    assign z = ^{a, b};
+    assign z = ^{a, b, c, d};
 endmodule
 
 module portshape (input logic [7:0] bus, input logic [1:0] p, q,
-                  output logic y, z);
+                  input logic [3:0] ps, output logic y, z);
     portshape_mp   u_mp   (.p(bus), .y(y));
-    portshape_anon u_anon (p, q, z);
+    portshape_anon u_anon (p, q, ps, z);
 endmodule

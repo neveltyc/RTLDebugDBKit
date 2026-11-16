@@ -972,7 +972,7 @@ crossing, never NULL.
 **`v_stmt`** — one row per statement: `stmt_id, inst_id,
 module_id, module_name, scope_node_id, proc_id, ordinal, sequence,
 stmt_kind, construct, assign_kind, delay, dropped_operand_count,
-call_site_id, file_path, src_path, src_line, src_col`.
+call_site_id, branch_id, file_path, src_path, src_line, src_col`.
 
 **`v_stmt_target`** — one row per target reference: `target_id, stmt_id,
 ordinal, net_id, net_name, target_kind, lo, hi, is_exact,

@@ -7,6 +7,7 @@
 package cfg_pkg;
     logic [7:0] mask;
     logic       enable;
+    logic [7:0] lut [0:1];
     // A task living in the package, called twice from one procedure. Its
     // body is written once and walked once per call site, so the statement
     // rows come in two sets -- and the statement layer is where a consumer
@@ -23,9 +24,11 @@ package cfg_pkg;
 endpackage
 
 module reader_a(input logic [7:0] d, output logic [7:0] q);
+    logic [7:0] local_lut [0:1];
+    assign local_lut = cfg_pkg::lut;
     // Resolves to cfg_pkg.mask: driver_kind is data (through the package net),
     // not external.
-    assign q = d & cfg_pkg::mask;
+    assign q = d & cfg_pkg::mask ^ local_lut[0];
 endmodule
 
 module reader_b(input logic [7:0] d, output logic [7:0] q);

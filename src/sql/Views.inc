@@ -371,6 +371,7 @@ WITH seg AS (
            OR c.outer_net_id IS NOT NULL OR hr.resolved_net_id IS NOT NULL)
       AND (c.term_lo IS NULL OR mp.term_hi IS NULL OR c.term_lo <= mp.term_hi)
       AND (mp.term_lo IS NULL OR c.term_hi IS NULL OR mp.term_lo <= c.term_hi)
+      AND (hr.resolved_net_id IS NULL OR hr.resolved_net_id != mp.inner_net_id)
       AND c.outer_net_id IS NULL
 ),
 arc AS (

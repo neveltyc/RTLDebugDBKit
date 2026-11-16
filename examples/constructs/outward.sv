@@ -68,10 +68,17 @@ module outward_leaf (input logic clk, output logic [7:0] q, gated, taken,
         if (unit_en) gated <= unit_cfg;  // both the read AND the gating
     always_comb bump(unit_cfg, taken);   // package task: formal is outward
     always_comb setit(setb);             // the same, with nothing read
-    always_comb begin                    // and the same from a condition
+    function automatic bit local_chk(input logic [7:0] a, output logic [7:0] o);
+        o = a;
+        return |a;
+    endfunction
+    logic [7:0] rhsb;
+    logic       hit_r;
+    always_comb begin                    // and the same from a condition or RHS
         hit = 1'b0;
         if (chk(unit_cfg, condb))
             hit = 1'b1;
+        hit_r = |($unsigned(local_chk(unit_cfg, rhsb)));
     end
 
     // A built-in method registers as a system call in slang, but nothing

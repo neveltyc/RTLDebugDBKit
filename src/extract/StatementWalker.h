@@ -87,6 +87,7 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
     /// `allocCallSite` mints a template call-site row for the entered call and
     /// returns its index. Both null outside a real build (dry runs).
     int32_t* callSiteSlot = nullptr;
+    int32_t* stmtSlot = nullptr;
     /// The subroutine whose body is being walked, so `return` knows what it
     /// writes. Null outside one.
     const SubroutineSymbol* curSub = nullptr;
@@ -177,10 +178,16 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
         std::vector<Ref> reads;
         filteredConstants = 0;
         collectRefs(stmt.cond, eval, reads);
+        dropCallOutputs(stmt.cond, reads);
+        emitSystemWritesIn(stmt.cond);
         emit(ReadNode{std::move(reads), ReadNode::Kind::Assertion,
                       assertionWord(stmt.assertionKind), currentBranch(), seq++,
                       filteredConstants, stmt.sourceRange});
-        visitDefault(stmt);
+        visitGuarded([&] { stmt.cond.visit(*this); });
+        if (stmt.ifTrue)
+            stmt.ifTrue->visit(*this);
+        if (stmt.ifFalse)
+            stmt.ifFalse->visit(*this);
     }
 
     void handle(const ConcurrentAssertionStatement& stmt) {
@@ -190,16 +197,23 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
         emit(ReadNode{std::move(reads), ReadNode::Kind::Assertion,
                       assertionWord(stmt.assertionKind), currentBranch(), seq++,
                       filteredConstants, stmt.sourceRange});
-        visitDefault(stmt);
+        visitGuarded([&] { stmt.propertySpec.visit(*this); });
+        if (stmt.ifTrue)
+            stmt.ifTrue->visit(*this);
+        if (stmt.ifFalse)
+            stmt.ifFalse->visit(*this);
     }
 
     void handle(const WaitStatement& stmt) {
         std::vector<Ref> reads;
         filteredConstants = 0;
         collectRefs(stmt.cond, eval, reads);
+        dropCallOutputs(stmt.cond, reads);
+        emitSystemWritesIn(stmt.cond);
         emit(ReadNode{std::move(reads), ReadNode::Kind::Wait, "wait", currentBranch(),
                       seq++, filteredConstants, stmt.sourceRange});
-        visitDefault(stmt);
+        visitGuarded([&] { stmt.cond.visit(*this); });
+        stmt.stmt.visit(*this);
     }
 
     /// A statement whose whole effect is a call: `$display(...)`, `t(a, b);`.
@@ -289,6 +303,10 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
             Finder(StatementWalker& self, std::set<const ValueSymbol*>& out,
                    std::vector<Ref>* refs) :
                 self(self), out(out), refs(refs) {}
+            void handle(const CallExpression& c) {
+                if (c.isSystemCall())
+                    visitDefault(c);
+            }
             void handle(const AssignmentExpression& e) {
                 std::vector<Ref> targets;
                 collectRefs(e.left(), self.eval, targets, /*skipSelectors=*/true);
@@ -352,23 +370,28 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
             if (!iffs.empty()) {
                 std::vector<Ref> reads;
                 filteredConstants = 0;
-                for (auto* c : iffs)
+                for (auto* c : iffs) {
+                    const size_t mark = reads.size();
                     collectRefs(*c, eval, reads);
+                    dropCallOutputs(*c, reads, mark);
+                    emitSystemWritesIn(*c);
+                }
                 if (!reads.empty())
                     emit(ReadNode{std::move(reads), ReadNode::Kind::Wait,
                                   "wait", currentBranch(), seq++, filteredConstants,
                                   stmt.sourceRange});
             }
         }
+        visitGuarded([&] { stmt.timing.visit(*this); });
         const std::string d = delayText(&stmt.timing);
         if (!d.empty()) {
             const std::string saved = pendingDelay;
             pendingDelay = d;
-            visitDefault(stmt);
+            stmt.stmt.visit(*this);
             pendingDelay = saved;
             return;
         }
-        visitDefault(stmt);
+        stmt.stmt.visit(*this);
     }
 
     /// Visits the condition expressions of a branch with `bindable` off --
@@ -406,34 +429,53 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
     /// runs when control reaches the branch, whichever arm it then takes,
     /// so its body's statements belong to the enclosing context and not to
     /// either arm.
+    void dropCallOutputs(const Expression& expr, std::vector<Ref>& refs,
+                         size_t from = 0) {
+        std::set<const Expression*> written;
+        collectCallOutputs(expr, written);
+        if (!written.empty()) {
+            refs.erase(std::remove_if(refs.begin() + std::ptrdiff_t(from), refs.end(),
+                                      [&](const Ref& r) {
+                                          return written.count(r.origin) > 0;
+                                      }),
+                       refs.end());
+        }
+    }
+
+    void dropCallOutputs(const Expression& expr, std::vector<Slot>& slots) {
+        std::set<const Expression*> written;
+        collectCallOutputs(expr, written);
+        if (!written.empty()) {
+            slots.erase(std::remove_if(slots.begin(), slots.end(),
+                                       [&](const Slot& s) {
+                                           return written.count(s.ref.origin) > 0;
+                                       }),
+                        slots.end());
+        }
+    }
+
     void collectGating(const Expression& expr, std::vector<Ref>& out) {
         const size_t mark = out.size();
         collectRefs(expr, eval, out);
         dropLoopVars(out, mark);
-        std::set<const Expression*> written;
-        collectCallOutputs(expr, written);
-        if (!written.empty()) {
-            out.erase(std::remove_if(out.begin() + std::ptrdiff_t(mark), out.end(),
-                                     [&](const Ref& r) {
-                                         return written.count(r.origin) > 0;
-                                     }),
-                      out.end());
-        }
+        dropCallOutputs(expr, out, mark);
         emitSystemWritesIn(expr);
     }
 
-    /// A system task called in a CONDITION still writes its argument, and
-    /// the write has nowhere to go: the call belongs to no statement, so
+    /// A system task called in an expression still writes its argument, and
+    /// the write has nowhere to go: the call is not the statement itself, so
     /// v_driver cannot tell it from a tie-off the way it does for a
     /// statement-level one. It gets a row of its own -- the same answer the
     /// procedure-header `event_control` row is to reads with no statement.
-    /// Only the write travels; what the condition reads is gating already.
+    /// Only the write travels; what the enclosing expression reads is already
+    /// collected there.
     ///
     /// One row per OUTERMOST call, carrying everything it writes, which is
     /// the shape a statement-level call has. Emitting per nested call
     /// instead recorded an inner write twice: once for the inner call and
     /// again for the outer, whose collection reaches through it.
     void emitSystemWritesIn(const Expression& expr) {
+        const int32_t savedStmt = stmtSlot ? *stmtSlot : -1;
         struct Finder : ASTVisitor<Finder, VisitFlags::AllGood> {
             StatementWalker& self;
             explicit Finder(StatementWalker& self) : self(self) {}
@@ -456,6 +498,8 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
         };
         Finder f(*this);
         expr.visit(f);
+        if (stmtSlot)
+            *stmtSlot = savedStmt;
     }
 
     /// The expressions a call inside `expr` writes without reading: the
@@ -1025,19 +1069,29 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
                 return;
         }
         std::vector<Ref> targets;
+        std::vector<Ref> selReads;
+        filteredConstants = 0;
         collectRefs(expr.operand(), eval, targets, /*skipSelectors=*/true);
+        collectLeftSelectorRefs(expr.operand(), selReads);
+        dropLoopVars(selReads);
+        const int64_t dropped = filteredConstants;
+        const int32_t savedStmt = stmtSlot ? *stmtSlot : -1;
         for (auto& dst : targets) {
             if (loopVars.count(dst.sym))
                 continue;
-            // Reads and writes the same bits of the same object -- as
-            // positional as a mapping gets. Each target is its own
-            // statement, as it always was here.
-            emit(AssignmentNode{{TargetRecord{dst, {PairedSrc{dst, dst, true, dst}}}},
+            // Arithmetic carries between bits, so the self-read stays at
+            // range granularity like `a += 1`.
+            std::vector<PairedSrc> pairs = {PairedSrc{dst, dst, false, dst}};
+            for (auto& sel : selReads)
+                pairs.push_back(PairedSrc{sel, dst, false, sel});
+            emit(AssignmentNode{{TargetRecord{dst, std::move(pairs)}},
                                 currentBranch(), expr.sourceRange, seq++,
-                                /*blocking=*/true, 0, subDepth > 0,
+                                /*blocking=*/true, dropped, subDepth > 0,
                                 pendingDelay, constructOverride});
         }
         visitDefault(expr);
+        if (stmtSlot)
+            *stmtSlot = savedStmt;
     }
 
     /// `-> ev`. Without a row the event had loads and no cause at all,
@@ -1048,7 +1102,7 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
         collectRefs(stmt.target, eval, events, /*skipSelectors=*/true);
         emit(TriggerNode{std::move(events), currentBranch(), seq++,
                          filteredConstants, stmt.sourceRange});
-        visitDefault(stmt);
+        visitGuarded([&] { visitDefault(stmt); });
     }
 
     /// `disable blk`. It names a block, not a net, so the row exists for
@@ -1104,8 +1158,11 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
             (*budget)--;
         subDepth++;
         const SubroutineSymbol* savedSub = curSub;
+        const int32_t savedStmt = stmtSlot ? *stmtSlot : -1;
         curSub = *sub;
         (*sub)->getBody().visit(*this);
+        if (stmtSlot)
+            *stmtSlot = savedStmt;
         curSub = savedSub;
         subDepth--;
         activeSubs.erase(*sub);
@@ -1165,6 +1222,8 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
             // even where the actual fills the formal exactly.
             std::vector<Slot> actualSlots;
             collectSlots(*actualExpr, eval, 0, actualSlots, /*skipSelectors=*/writes);
+            if (!writes)
+                dropCallOutputs(*actualExpr, actualSlots);
             // A constant actual leaves no slot to pair, and the formal
             // then had no driver at all -- while the same tie-off
             // written as a port connection records one. The formal is
@@ -1227,7 +1286,7 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
         collectRefs(s.lvalue, eval, writes, /*skipSelectors=*/true);
         emit(ReleaseNode{std::move(writes), s.isRelease, currentBranch(), seq++,
                          filteredConstants, s.sourceRange});
-        visitDefault(s);
+        visitGuarded([&] { visitDefault(s); });
     }
 
     /// `case … matches` had no handler, so it fell to visitDefault and
@@ -1318,10 +1377,12 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
         std::vector<Slot> rhsSlots;
         filteredConstants = 0;
         collectSlots(src, eval, 0, rhsSlots);
+        dropCallOutputs(src, rhsSlots);
         collectAuxSlots(src, 0, rhsSlots, /*selectors=*/false);
         dropLoopVars(rhsSlots);
         const int64_t dropped = filteredConstants;
         eval.reset();
+        emitSystemWritesIn(src);
 
         const Slot dstSlot = Slot::unpositioned(dst);
         std::vector<PairedSrc> pairs;
@@ -1405,6 +1466,7 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
         std::vector<Slot> rhsSlots;
         filteredConstants = 0;
         collectSlots(expr.right(), eval, 0, rhsSlots);
+        dropCallOutputs(expr.right(), rhsSlots);
         collectAuxSlots(expr.right(), 0, rhsSlots, /*selectors=*/false);
         collectAuxSlots(expr.left(), 0, rhsSlots, /*selectors=*/true);
         // `a += b` reads a, and nothing above finds that read. slang does not
@@ -1431,6 +1493,7 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
         const int64_t droppedConstants = filteredConstants;
 
         eval.reset();
+        emitSystemWritesIn(expr.right());
 
         // An intra-assignment delay (`a = #3 b;`) belongs to this statement
         // alone; a statement-level one arrives through pendingDelay.
@@ -1460,6 +1523,7 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
         }
         // One node owning every target of the statement -- what the old
         // firstTarget flag reconstructed. No targets, no statement.
+        const int32_t savedStmt = stmtSlot ? *stmtSlot : -1;
         if (!records.empty()) {
             emit(AssignmentNode{std::move(records), currentBranch(), expr.sourceRange,
                                 stmtSeq, expr.isBlocking(), droppedConstants,
@@ -1467,6 +1531,8 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
         }
 
         visitDefault(expr);
+        if (stmtSlot)
+            *stmtSlot = savedStmt;
     }
 
     void collectLeftSelectorRefs(const Expression& lhs, std::vector<Ref>& out) {

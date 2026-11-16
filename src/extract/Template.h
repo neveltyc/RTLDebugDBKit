@@ -121,6 +121,9 @@ struct TplStmt {
     int64_t dropped = 0;
     int32_t callSite = -1;   // the call-site expansion this belongs to (-1 = none)
     int32_t branch = -1;     // the gating level it sits in (-1 = ungated)
+    int64_t nextTarget = 0;  // per-stmt dense ordinals
+    int64_t nextOperand = 0;
+    int64_t nextExpr = 0;
     TplLoc loc;
 };
 

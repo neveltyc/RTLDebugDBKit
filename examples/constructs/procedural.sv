@@ -287,7 +287,11 @@ endmodule
 // have and missed one it does.
 module emptylevel (input logic clk, input logic en, input logic gate,
                    input logic [7:0] a, output logic [7:0] q);
+    logic [7:0] inc_arr [0:1];
+    int rhs_seed, rhs_ok;
+    initial rhs_ok = $value$plusargs("S=%d", rhs_seed);
     always_ff @(posedge clk) begin
+        inc_arr[a[0]]++;
         if (en) ;                             // an arm that gates nothing
         else    q <= a;
         for (int i = 0; i < 2; i = i + 1) ;   // a body that does nothing

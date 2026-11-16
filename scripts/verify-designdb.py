@@ -996,6 +996,7 @@ check(one("""
     WHERE d.dep_kind = 'alias'
       AND NOT EXISTS (SELECT 1 FROM net_dep r
                       WHERE r.dep_kind = 'alias'
+                        AND r.id != d.id
                         AND r.stmt_id = d.stmt_id
                         AND r.src_net_id = d.tgt_net_id
                         AND r.tgt_net_id = d.src_net_id)""") == 0,
@@ -1003,8 +1004,10 @@ check(one("""
 check(one("""
     SELECT count(*) FROM net_dep
     WHERE dep_kind = 'alias'
-      AND src_net_id = tgt_net_id""") == 0,
-      "an alias never binds a net to itself")
+      AND src_net_id = tgt_net_id
+      AND src_exact = 1 AND tgt_exact = 1
+      AND src_lo IS tgt_lo AND src_hi IS tgt_hi""") == 0,
+      "an alias never binds a net range to itself")
 check(one("""
     SELECT count(*) FROM stmt
     WHERE stmt_kind = 'alias'
@@ -1433,6 +1436,8 @@ SEG = """
            OR c.outer_net_id IS NOT NULL OR hr.resolved_net_id IS NOT NULL)
       AND (c.term_lo IS NULL OR mp.term_hi IS NULL OR c.term_lo <= mp.term_hi)
       AND (mp.term_lo IS NULL OR c.term_hi IS NULL OR mp.term_lo <= c.term_hi)
+      AND (c.outer_net_id IS NOT NULL OR hr.resolved_net_id IS NULL
+           OR hr.resolved_net_id != mp.inner_net_id)
 """
 OUTER_PRESENT = "(c.outer_net_id IS NOT NULL OR hr.resolved_net_id IS NOT NULL)"
 # The seam-closing check: the view emits exactly the base-table overlap, no
@@ -1476,6 +1481,8 @@ EXPECTED_CONN_OVERLAPS = """
                OR c.term_lo <= mp.term_hi)
           AND (mp.term_lo IS NULL OR c.term_hi IS NULL
                OR mp.term_lo <= c.term_hi)
+          AND (c.outer_net_id IS NOT NULL OR hr.resolved_net_id IS NULL
+               OR hr.resolved_net_id != mp.inner_net_id)
     ), arc AS (
         SELECT seg.*,
                CASE WHEN c_lo IS NULL THEN m_lo
@@ -2706,6 +2713,23 @@ if mode == "procedural":
         SELECT count(*) FROM v_driver
         WHERE signal_name='shift_self' AND driver_kind='constant'""") == 0,
           "and is not reported as constant-driven")
+    check(one("""
+        SELECT count(*) FROM v_net_dep
+        WHERE tgt_name='inc_arr' AND src_name='inc_arr'
+          AND map_exact=0""") == 1,
+          "an increment is range-level, never per-bit")
+    check(one("""
+        SELECT count(*) FROM v_net_dep
+        WHERE tgt_name='inc_arr' AND src_name='a' AND dep_kind='data'""") == 1,
+          "and an increment's lvalue selector is read")
+    check(one("""
+        SELECT count(*) FROM v_driver
+        WHERE signal_name='rhs_seed' AND driver_kind='system_task'""") == 1,
+          "a system call on the right-hand side still drives its output")
+    check(one("""
+        SELECT count(*) FROM v_net_dep
+        WHERE tgt_name='rhs_ok' AND src_name='rhs_seed'""") == 0,
+          "and its written argument is not read by the assignment")
     # ---- LRM 12 statements and LRM 13.4 return
     # LRM 13.4 -- `return e;` writes the subroutine's implicit result
     # variable, which slang does not synthesise as an assignment. The two
@@ -3075,6 +3099,13 @@ if mode == "portshape":
               AND m.inner_lo=0 AND m.inner_hi=1 AND m.map_exact=1""",
                   member) == 1,
               f"a selected port maps {member}[1:0], not the whole net")
+    check(one("""
+        SELECT count(*) FROM v_term_map m
+        JOIN v_tree_node n ON n.node_id = m.term_inst_id
+        WHERE n.node_name='u_anon' AND m.term_name='ps'
+          AND m.inner_net_name='c' AND m.term_lo=2 AND m.term_hi=3
+          AND m.inner_lo=0 AND m.inner_hi=1 AND m.map_exact=1""") == 1,
+          "a MultiPort member carrying a select maps its selected bits")
 
 
 if mode == "udp":
@@ -3286,6 +3317,19 @@ if mode == "outward":
               ON d.signal_net_id = t.net_id AND d.stmt_id = t.stmt_id
             WHERE t.net_name = ? AND t.target_kind = 'written_by'""", net) == 1,
               f"and the two views agree that that statement writes {net}")
+    check(one("""
+        SELECT count(*) FROM v_driver
+        WHERE signal_name = 'rhsb' AND driver_kind = 'procedure'
+          AND driver_name = 'local_chk.o'""") == 1,
+          "an output actual on the right-hand side is driven by its formal")
+    check(one("""
+        SELECT count(*) FROM v_driver
+        WHERE signal_name = 'rhsb' AND driver_kind = 'system_task'""") == 0,
+          "and wrapping the call in a system function adds no system_task write")
+    check(one("""
+        SELECT count(*) FROM v_net_dep
+        WHERE tgt_name = 'hit_r' AND src_name = 'rhsb'""") == 0,
+          "and does not drive the assignment target")
     # And the same write from a condition, which has no statement to be a
     # position within -- so the dependency stands alone, and the fact that
     # `condb` is written survives even though nothing can say where.
@@ -3386,6 +3430,17 @@ if mode == "naming":
     check(one("""
         SELECT count(*) FROM hier_ref WHERE path IN ('u.1.v', '\\u.1.v')""") == 0,
           "and never a respelling of it")
+    check(one("""
+        SELECT count(*) FROM v_net n JOIN v_tree_node t
+          ON t.node_id = n.scope_node_id
+        WHERE n.net_name = 'g[0].gf.x' AND t.node_name = 'g[0]'""") == 1,
+          "a subroutine net inside a generate block belongs to that scope")
+    check(one("""
+        SELECT count(*) FROM v_net n JOIN v_tree_node t
+          ON t.node_id = n.inst_id
+        WHERE t.node_kind = 'package' AND t.node_name = '\\pkg.1 '
+          AND n.net_name = '\\var.1 '""") == 1,
+          "an escaped package and its member keep slang's escaped spelling")
 
 if mode == "concatcursor":
     # A pattern whose element order is not most significant first takes the
@@ -3950,8 +4005,13 @@ if mode == "aliascat":
     # Each reference is its own side, paired only against the OTHER written
     # side: a and b are different bits of c, never aliases of each other.
     check(one("""
-        SELECT count(*) FROM v_net_dep WHERE dep_kind='alias'""") == 6,
-          "the two statements bind three pairs, both directions")
+        SELECT count(*) FROM v_net_dep WHERE dep_kind='alias'""") == 8,
+          "the alias statements bind four pairs, both directions")
+    check(one("""
+        SELECT count(*) FROM v_net_dep
+        WHERE dep_kind='alias' AND src_name='self_w'
+          AND tgt_name='self_w'""") == 2,
+          "distinct slices of one net bind to each other in both directions")
     for x, y in (("a", "c"), ("b", "c")):
         check(one("""
             SELECT count(*) FROM v_net_dep
@@ -4216,6 +4276,11 @@ if mode == "callsite":
           f"got {sorted(v1)}")
     check('b' in v2 and 'a' not in v2,
           "and call site 2's", f"got {sorted(v2)}")
+    check(one("""
+        SELECT count(DISTINCT cs.caller_stmt_id) FROM v_call_site cs
+        JOIN v_stmt s ON s.stmt_id = cs.caller_stmt_id
+        WHERE cs.subroutine_name = 'inv' AND s.call_site_id IS NULL""") == 1,
+          "two calls in one statement both name that statement as caller")
 
 if mode == "package":
     # A package is parentless without being a root, so it anchors its own
@@ -4289,6 +4354,19 @@ if mode == "package":
         JOIN v_call_site cs ON cs.call_site_id = s.call_site_id
         WHERE cs.subroutine_name='arm'""") == 1,
           "over one written statement, which is what the tag is for")
+    check(one("""
+        SELECT width FROM v_net n JOIN v_tree_node t ON t.node_id = n.inst_id
+        WHERE t.node_kind = 'package' AND n.net_name = 'lut'""") == 16,
+          "an unpacked package variable carries its flattened width")
+    check(one("""
+        SELECT count(*) FROM v_trace_edge e
+        JOIN v_net sn ON sn.net_id = e.src_net_id
+        JOIN v_net dn ON dn.net_id = e.dst_net_id
+        WHERE sn.net_name = 'lut' AND dn.net_name = 'local_lut'
+          AND e.src_lo = 0 AND e.src_hi = 15
+          AND e.dst_lo = 0 AND e.dst_hi = 15
+          AND e.map_kind = 'exact'""") == 1,
+          "and a whole-array copy from a package normalizes as exact")
 
 if mode == "incomplete":
     # ---- a definition that is missing

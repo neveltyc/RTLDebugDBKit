@@ -262,9 +262,6 @@ int32_t TemplateBuilder::newStmt(Build& b, StmtKind kind, std::string construct,
     const int32_t idx = int32_t(b.t->stmts.size());
     b.t->stmts.push_back(std::move(s));
     b.curStmt = idx;
-    b.targetOrdinal = 0;
-    b.operandOrdinal = 0;
-    b.exprOrdinal = 0;
     return idx;
 }
 
@@ -272,7 +269,7 @@ int32_t TemplateBuilder::addExprRef(Build& b, int32_t stmt, const Ref& r, RefRol
                                     int32_t netIdx) {
     TplExprRef e;
     e.stmt = stmt;
-    e.ordinal = b.exprOrdinal++;
+    e.ordinal = b.t->stmts[size_t(stmt)].nextExpr++;
     e.net = netIdx;
     e.role = role;
     e.r = rangeOf(r);
@@ -371,7 +368,7 @@ void TemplateBuilder::fillResolution(Build& b, TplHierRef& row, const Ref& r) {
                 !r.sym->name.empty()) {
                 row.resolve = TplHierRef::Package;
                 row.segs = {std::string(owner.name)};
-                row.netName = std::string(r.sym->name);
+                row.netName = escapedSegment(r.sym->name);
                 return;
             }
         }
@@ -808,9 +805,12 @@ void TemplateBuilder::buildTermMaps(Build& b, const InstanceBodySymbol& body) {
         // symbol), so testing the symbol first took a 2-bit formal onto the
         // whole of a 4-bit net and called the mapping exact -- a one-to-one
         // claim across widths that cannot hold.
-        auto internalSegs = [&](const Expression& inner) {
+        auto internalSegs = [&](const Expression& inner, uint64_t base = 0,
+                                uint64_t total = 0, bool degraded = false) {
             std::vector<ConnRef> segs;
-            collectConnRefs(inner, evalCtx, segs);
+            collectConnRefs(inner, evalCtx, segs, base, degraded);
+            if (!total)
+                total = inner.type ? flattenedWidth(*inner.type) : 0;
             for (auto& cn : segs) {
                 if (!cn.ref.sym)
                     continue;
@@ -818,9 +818,8 @@ void TemplateBuilder::buildTermMaps(Build& b, const InstanceBodySymbol& body) {
                 if (netIdx < 0)
                     continue;
                 TplRange termR;
-                const uint64_t fw = inner.type ? flattenedWidth(*inner.type) : 0;
-                if (cn.windowExact && fw &&
-                    !(cn.winLo == 0 && cn.winHi + 1 >= fw))
+                if (cn.windowExact && total &&
+                    !(cn.winLo == 0 && cn.winHi + 1 >= total))
                     termR.bits = std::make_pair(cn.winLo, cn.winHi);
                 termR.exact = cn.windowExact;
                 addSeg(netIdx, termR, rangeOf(cn.ref), cn.positional);
@@ -838,24 +837,31 @@ void TemplateBuilder::buildTermMaps(Build& b, const InstanceBodySymbol& body) {
         }
         else if (portSym->kind == SymbolKind::MultiPort) {
             // Members are declared MSB first, exactly as a concatenation
-            // is written; each maps whole onto its own window.
+            // is written; each maps onto its own window.
             auto& mp = portSym->as<MultiPortSymbol>();
             const uint64_t total = mp.getType().isIntegral()
                                        ? mp.getType().getBitWidth()
                                        : 0;
             MsbCursor cursor(0, total);
             for (auto* member : mp.ports) {
-                if (!member || !member->internalSymbol ||
-                    !ValueSymbol::isKind(member->internalSymbol->kind))
+                if (!member)
                     continue;
-                auto& vs = member->internalSymbol->as<ValueSymbol>();
                 const uint64_t w = member->getType().isIntegral()
                                        ? member->getType().getBitWidth()
                                        : 0;
-                TplRange termR;
-                bool mapping = false;
                 const auto window =
                     (total && w) ? cursor.advance(w) : std::nullopt;
+                if (auto* inner = member->getInternalExpr()) {
+                    internalSegs(*inner, window ? window->lo : 0, total,
+                                 !window);
+                    continue;
+                }
+                if (!member->internalSymbol ||
+                    !ValueSymbol::isKind(member->internalSymbol->kind))
+                    continue;
+                auto& vs = member->internalSymbol->as<ValueSymbol>();
+                TplRange termR;
+                bool mapping = false;
                 if (window) {
                     if (!(window->lo == 0 && w == total))
                         termR.bits = std::make_pair(window->lo, window->hi);
@@ -929,6 +935,7 @@ void TemplateBuilder::buildProcedure(Build& b, const AnalyzedProcedure& proc) {
             for (auto& r : reads)
                 recordRead(b, s, r, RefRole::Event, procAt, evalCtx);
         }
+        b.curStmt = -1;
     }
 
     bool reached = false;
@@ -1061,6 +1068,7 @@ void TemplateBuilder::buildProcedure(Build& b, const AnalyzedProcedure& proc) {
     walker.budget = &b.callBudget;
     walker.truncated = &b.truncatedCalls;
     walker.callSiteSlot = &b.curCallSite;
+    walker.stmtSlot = &b.curStmt;
     walker.allocCallSite = [&b](const SubroutineSymbol& sub, int64_t depth,
                                 bool bindable) -> int32_t {
         TplCallSite cs;
@@ -1175,7 +1183,7 @@ void TemplateBuilder::recordReleaseTarget(Build& b, int32_t stmt, const Ref& r,
     }
     TplStmtRef tr;
     tr.stmt = stmt;
-    tr.ordinal = b.targetOrdinal++;
+    tr.ordinal = b.t->stmts[size_t(stmt)].nextTarget++;
     tr.net = netIdx;
     tr.r = rangeOf(r);
     b.t->targets.push_back(std::move(tr));
@@ -1217,7 +1225,7 @@ void TemplateBuilder::recordSystemWrite(Build& b, int32_t stmt, const Ref& r,
     // Per statement, like every other target site. This one used the template
     // vector's size, which is a global index leaked into a column the doc
     // defines as "position in a declaration or extraction list".
-    tr.ordinal = b.targetOrdinal++;
+    tr.ordinal = b.t->stmts[size_t(stmt)].nextTarget++;
     tr.net = netIdx;
     tr.r = rangeOf(r);
     const int32_t targetIdx = int32_t(b.t->targets.size());
@@ -1377,7 +1385,7 @@ void TemplateBuilder::fileAssignment(Build& b, const std::vector<TargetRecord>& 
     else {
         TplStmtRef tr;
         tr.stmt = stmt;
-        tr.ordinal = b.targetOrdinal++;
+        tr.ordinal = b.t->stmts[size_t(stmt)].nextTarget++;
         tr.net = dstNet;
         tr.r = rangeOf(dst);
         targetIdx = int32_t(b.t->targets.size());
@@ -1400,7 +1408,7 @@ void TemplateBuilder::fileAssignment(Build& b, const std::vector<TargetRecord>& 
         if (srcNet >= 0) {
             TplStmtRef orow;
             orow.stmt = stmt;
-            orow.ordinal = b.operandOrdinal++;
+            orow.ordinal = b.t->stmts[size_t(stmt)].nextOperand++;
             orow.net = srcNet;
             orow.r = rangeOf(p.src);
             operandIdx = int32_t(b.t->operands.size());
@@ -1549,7 +1557,7 @@ void TemplateBuilder::fileBinding(Build& b, const BindNode& n, const TplLoc& at,
             return;
         TplStmtRef tr;
         tr.stmt = stmt;
-        tr.ordinal = b.targetOrdinal++;
+        tr.ordinal = b.t->stmts[size_t(stmt)].nextTarget++;
         tr.net = formalNet;
         tr.r = rangeOf(n.pair.tgt);
         const int32_t targetIdx = int32_t(b.t->targets.size());
@@ -1617,7 +1625,7 @@ void TemplateBuilder::fileBinding(Build& b, const BindNode& n, const TplLoc& at,
             if (stmt >= 0) {
                 TplStmtRef tr;
                 tr.stmt = stmt;
-                tr.ordinal = b.targetOrdinal++;
+                tr.ordinal = b.t->stmts[size_t(stmt)].nextTarget++;
                 tr.net = actualIdx;
                 tr.r = rangeOf(actual);
                 targetIdx = int32_t(b.t->targets.size());
@@ -1698,7 +1706,7 @@ void TemplateBuilder::fileBinding(Build& b, const BindNode& n, const TplLoc& at,
         if (stmt >= 0) {
             TplStmtRef tr;
             tr.stmt = stmt;
-            tr.ordinal = b.targetOrdinal++;
+            tr.ordinal = b.t->stmts[size_t(stmt)].nextTarget++;
             tr.net = actualNet;
             tr.r = rangeOf(actual);
             targetIdx = int32_t(b.t->targets.size());
@@ -1849,28 +1857,44 @@ void TemplateBuilder::buildNetAliases(Build& b, const InstanceBodySymbol& body) 
                 b.curStmt = saved;
                 continue;
             }
-            TplStmtRef tr;
-            tr.stmt = stmt;
-            tr.ordinal = b.targetOrdinal++;
-            tr.net = sd.net;
-            tr.r = rangeOf(sd.ref);
-            sd.target = int32_t(b.t->targets.size());
-            b.t->targets.push_back(std::move(tr));
-
-            TplStmtRef orow;
-            orow.stmt = stmt;
-            orow.ordinal = b.operandOrdinal++;
-            orow.net = sd.net;
-            orow.r = rangeOf(sd.ref);
-            sd.operand = int32_t(b.t->operands.size());
-            b.t->operands.push_back(std::move(orow));
             sides.push_back(std::move(sd));
             }
         }
 
+        auto pairsWith = [&](size_t i, size_t j) {
+            if (i == j || sides[i].group == sides[j].group)
+                return false;
+            const TplRange srcR = rangeOf(sides[i].ref);
+            const TplRange tgtR = rangeOf(sides[j].ref);
+            return !(sides[i].net == sides[j].net && srcR.exact && tgtR.exact &&
+                     srcR.bits == tgtR.bits);
+        };
+        for (size_t i = 0; i < sides.size(); i++) {
+            bool active = false;
+            for (size_t j = 0; j < sides.size() && !active; j++)
+                active = pairsWith(i, j);
+            if (!active)
+                continue;
+            TplStmtRef tr;
+            tr.stmt = stmt;
+            tr.ordinal = b.t->stmts[size_t(stmt)].nextTarget++;
+            tr.net = sides[i].net;
+            tr.r = rangeOf(sides[i].ref);
+            sides[i].target = int32_t(b.t->targets.size());
+            b.t->targets.push_back(std::move(tr));
+
+            TplStmtRef orow;
+            orow.stmt = stmt;
+            orow.ordinal = b.t->stmts[size_t(stmt)].nextOperand++;
+            orow.net = sides[i].net;
+            orow.r = rangeOf(sides[i].ref);
+            sides[i].operand = int32_t(b.t->operands.size());
+            b.t->operands.push_back(std::move(orow));
+        }
+
         for (size_t i = 0; i < sides.size(); i++) {
             for (size_t j = 0; j < sides.size(); j++) {
-                if (i == j || sides[i].group == sides[j].group)
+                if (!pairsWith(i, j))
                     continue;
                 TplDep d;
                 d.src.net = sides[i].net;

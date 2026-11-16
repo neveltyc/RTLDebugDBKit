@@ -24,6 +24,7 @@
 #include "slang/ast/types/Type.h"
 #include "slang/text/SourceManager.h"
 
+#include "extract/Ref.h"
 #include "extract/SymbolText.h"
 #include "extract/Template.h"
 
@@ -46,8 +47,9 @@ public:
         // Pass 2: stamp the elaborated tree.
         for (auto inst : compilation.getRoot().topInstances) {
             const int64_t nodeId = ++nodeCounter;
-            noteChild(0, std::string(inst->name), nodeId);
-            stampOccurrence(*inst, instanceGroup[inst], std::string(inst->name),
+            const std::string name = escapedSegment(inst->name);
+            noteChild(0, name, nodeId);
+            stampOccurrence(*inst, instanceGroup[inst], name,
                             nodeId, /*parentNode=*/0, /*parentInst=*/0,
                             /*ordinal=*/rootOrdinal++, TplLoc{},
                             /*ifaceBind=*/{});
@@ -739,7 +741,7 @@ private:
             TreeNodeRow node;
             node.id = nodeId;
             node.parentNodeId = 0;   // a pseudo-occurrence above the roots
-            node.name = std::string(pkg->name);
+            node.name = escapedSegment(pkg->name);
             node.nodeKind = word(NodeKind::Package);
             node.ordinal = rootOrdinal++;
             writer.addTreeNode(node);
@@ -767,11 +769,11 @@ private:
                 nrow.id = ++netCounter;
                 nrow.instId = nodeId;
                 nrow.scopeNodeId = nodeId;
-                nrow.name = std::string(vs.name);
+                nrow.name = escapedSegment(vs.name);
                 nrow.declarationKind = declarationKindOf(vs);
                 nrow.dataTypeId = writer.internDataType(typeOf(vs));
-                nrow.width = vs.getType().isIntegral()
-                                 ? int64_t(vs.getType().getBitWidth()) : -1;
+                if (const uint64_t w = bitWidthOf(vs))
+                    nrow.width = static_cast<int64_t>(w);
                 nrow.isImplicit = vs.kind == SymbolKind::Net &&
                                   vs.as<NetSymbol>().isImplicit;
                 const TplLoc nloc = locator.locate(vs.location);

@@ -17,9 +17,10 @@
 
 module aliascat (input logic [3:0] ia, ib);
     wire [3:0] a, b;
-    wire [7:0] c, d;
+    wire [7:0] c, d, self_w;
     assign a = ia;
     assign b = ib;
     alias {a, b} = c;    // two references on one side
     alias c = d;         // the control: exact mapping
+    alias self_w[3:0] = self_w[7:4];
 endmodule
