@@ -31,6 +31,10 @@ instance-level object model the field reference documents.
   (including nonintegral values) from `unevaluated`. Replicated constants
   and fully constant resized inputs use one segment. Mixed inputs retain
   surviving segments and account for extension bits.
+* Constant drivers, branch verdicts and loop counts use the same checks for
+  retained function state and recursion. A known zero repeat count marks
+  its body unreachable. Automatic local initializers contribute free reads
+  to the caller, and extra index writes prevent loop enumeration.
 
 ## v22
 

@@ -50,7 +50,7 @@ struct BranchFrame {
     CaseKind caseKind = CaseKind::None;
     CheckKind check = CheckKind::None;
     /// The compile-time verdict for this arm: 1 taken, 0 unreachable, -1
-    /// when the condition is not a constant. A statically false arm keeps
+    /// when the outcome is unknown. A statically false arm keeps
     /// its rows -- the statement is in the elaborated design and a source
     /// view shows it -- and says so here.
     int staticTaken = -1;

@@ -397,7 +397,7 @@ CREATE TABLE call_site(
 --                 the iter_* columns are the iteration space -- see below.
 --
 -- static_taken is the compile-time verdict: 1 this arm runs, 0 it cannot,
--- NULL the condition is not a constant. `localparam bit EN = 0; if (EN) …`
+-- NULL when the outcome is unknown. `localparam bit EN = 0; if (EN) …`
 -- keeps its statement and its dependency rows -- the statement is in the
 -- elaborated design, and a source view shows it where a pruned database
 -- would not -- and says here that nothing reaches them. A consumer filtering

@@ -27,6 +27,9 @@ carries its own integer, `db_info.schema_version`, which moves independently.
 * Preserve call-site IDs on argument bindings in conditions and track
   nested calls and calls in net declaration initializers.
 * Preserve caller locations and nested function reads in conditions and arguments.
+* Evaluate stateless automatic functions in configuration tests and constant
+  drivers. Keep loop counts unknown when calls can retain state, and mark
+  zero-count repeat bodies unreachable.
 * Correct selected port mappings, alias slices, call output writes,
   generate scope ownership and unpacked package variable widths.
 

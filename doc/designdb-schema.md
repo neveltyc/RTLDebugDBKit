@@ -393,11 +393,20 @@ under the point. Source line does not carry it: a whole case may be written
 on one.
 
 `static_taken` is the compile-time verdict: 1 this arm runs, 0 it cannot,
-NULL the condition is not a constant. `localparam bit EN = 0; if (EN) q = b;
+NULL when the outcome is unknown. `localparam bit EN = 0; if (EN) q = b;
 else q = c;` keeps the statement and the dependency rows of both arms and
 marks the `then` level 0. A dead-code filter excludes a statement whose
 level chain holds any `static_taken=0`; a parameterisation is per variant,
 so the two `EN` values mark opposite arms.
+
+**Function calls.** The exporter lets slang evaluate an expression when all
+user functions it reaches are automatic, have no static locals and form an
+acyclic call graph. This includes calls in arguments and local initializers.
+A runtime input can still prevent evaluation. Already elaborated parameter
+values remain usable. The same rule applies to driver values, `if` conditions,
+`case` selectors and labels, and loop bounds. An unsafe selector or label
+leaves the case arm verdicts unknown. Each label's own value is evaluated
+independently.
 
 The **iteration space** on a loop level says what the index runs over:
 
@@ -419,7 +428,11 @@ values are not an arithmetic progression and when the header gives the index
 no start. `iter_net_id` is NULL for the loops that name no index (`while`,
 `repeat`, `forever`) and for a header that steps more than one, which one
 set of these columns does not describe. `iter_count = 0` comes with
-`static_taken = 0`.
+`static_taken = 0`, including for `repeat(0)`. If a `for` index initializer,
+stop condition, step or `repeat` count contains an unsafe call, the count
+and progression remain NULL. Extra writes to the index in other initializers
+or the loop body also prevent enumeration. A known loop index still has an
+`iter_net_id`.
 
 An index is a variable the header **steps**. `for (acc = 8'd0; kk < 4; kk =
 kk + 1)` initialises `acc` and never steps it, so `acc` is an ordinary
@@ -565,8 +578,7 @@ across both tables. Integer keys include width and all four states. Uniform
 ones, X and Z use compact width-plus-fill codes. The shared `nonintegral`
 marker records successful evaluation without storing a value, so matching
 IDs do not establish equality for real, string or aggregate values.
-Calls to user functions are conservatively excluded from constant evaluation
-because they can retain state. Elaborated parameters remain eligible.
+Function calls follow the evaluation rule under *Function calls* above.
 
 Read `v_net_dep.const_value` and `v_net_conn.const_value` for the expanded
 integer results. These are

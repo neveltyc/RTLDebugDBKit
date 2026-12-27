@@ -47,6 +47,7 @@ MODES = {
     "callsite": "callsite_top",
     "binding": "binding_top",
     "constant": "constant_top",
+    "folding": "folding",
     "package": "package_top",
     "xmr": "xmr_top",
     "external": "tb_top",
@@ -4172,6 +4173,46 @@ if mode == "external":
         SELECT count(*) FROM v_driver
         WHERE signal_name IN ('o','nib') AND driver_kind='constant'""") == 0,
           "and no external source is misreported as a constant")
+
+if mode == "folding":
+    verdicts = con.execute("""
+        SELECT static_taken FROM v_branch WHERE branch_kind='if'
+        AND call_site_id IS NULL ORDER BY src_line""").fetchall()
+    check(verdicts == [(1,), (0,), (1,), (1,), (None,), (None,)],
+          "package, nested and parameter guards fold, static lifetimes stay unknown",
+          str(verdicts))
+    arms = con.execute("""
+        SELECT static_taken, labels FROM v_branch
+        WHERE branch_kind IN ('case_item','case_default') ORDER BY src_line""").fetchall()
+    check(arms == [(1, "2"), (0, None)] * 2 + [(None, None)] * 2,
+          "safe case selectors and labels fold, stateful labels do not", str(arms))
+    loops = con.execute("""
+        SELECT iter_name, iter_first, iter_step, iter_count, static_taken
+        FROM v_branch WHERE branch_kind='loop' ORDER BY src_line""").fetchall()
+    unknown = (None, None, None, None, None)
+    check(loops == [(name, None, None, None, None) for name in ("i","j","k")] +
+          [unknown, ("l", 0, 1, 2, None), (None, None, None, 2, None),
+           (None, None, None, 0, 0), (None, None, None, 0, 0), unknown,
+           ("idx", None, None, None, None), ("idx", None, None, None, None),
+           ("idx", 0, 1, 2, None), ("idx", None, None, None, None),
+           ("idx", None, None, None, None), ("u", None, None, None, None),
+           ("w", None, None, None, None),
+           ("k2", None, None, None, None)],
+          "stateful headers cannot establish an iteration count or dead body", str(loops))
+    check(one("""
+        SELECT count(*) FROM v_net_dep WHERE tgt_name IN ('folded','assigned')
+        AND const_value=?""", "8'b100") == 2 and
+          one("SELECT const_value FROM v_net_conn WHERE term_name='d'") == "8'b100",
+          "automatic function values agree across assignments, net initializers and pins")
+    check(one("""
+        SELECT count(*) FROM v_driver WHERE signal_name IN ('guarded','cycle')
+        AND driver_kind='unevaluated'""") == 2,
+          "initializer calls with static state and recursive calls stay unevaluated")
+    check(one("""
+        SELECT count(DISTINCT signal_name) FROM v_driver
+        WHERE signal_name IN ('dynamic_value','from_variable')
+        AND driver_name='a' AND driver_kind='data'""") == 2,
+          "automatic functions retain runtime input dependencies")
 
 if mode == "constant":
     pins = con.execute("""

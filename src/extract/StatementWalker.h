@@ -644,10 +644,10 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
         point.caseKind = caseKindOf(stmt.condition);
         point.check = checkOf(stmt.check);
         point.where = stmt.sourceRange;
-        bool runtimeCall = hasUserCall(stmt.expr);
+        bool runtimeCall = hasUnsafeCall(stmt.expr);
         for (const auto& item : stmt.items)
             for (const auto* label : item.expressions)
-                runtimeCall |= hasUserCall(*label);
+                runtimeCall |= hasUnsafeCall(*label);
         const auto [knownBranch, isKnown] = runtimeCall
             ? decltype(stmt.getKnownBranch(eval)){} : stmt.getKnownBranch(eval);
 
@@ -699,29 +699,6 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
         }
     }
 
-    /// The object an lvalue ultimately writes, through any number of
-    /// selects and member accesses.
-    static const ValueSymbol* rootValueSymbol(const Expression& expr) {
-        const Expression* e = &expr;
-        for (;;) {
-            switch (e->kind) {
-                case ExpressionKind::ElementSelect:
-                    e = &e->as<ElementSelectExpression>().value();
-                    continue;
-                case ExpressionKind::RangeSelect:
-                    e = &e->as<RangeSelectExpression>().value();
-                    continue;
-                case ExpressionKind::MemberAccess:
-                    e = &e->as<MemberAccessExpression>().value();
-                    continue;
-                case ExpressionKind::NamedValue:
-                case ExpressionKind::HierarchicalValue:
-                    return &e->as<ValueExpressionBase>().symbol;
-                default:
-                    return nullptr;
-            }
-        }
-    }
 
     /// One index a `for` header steps, with the expression that starts it
     /// where the header gives one. Both spellings count: `for (int i = 0;
@@ -739,10 +716,18 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
     struct AssignedFinder : ASTVisitor<AssignedFinder, VisitFlags::AllGood> {
         std::vector<const ValueSymbol*>& out;
         std::set<const ValueSymbol*> seen;
-        explicit AssignedFinder(std::vector<const ValueSymbol*>& out) : out(out) {}
+        std::set<const SubroutineSymbol*> visited;
+        EvalContext& eval;
+        bool followCalls;
+        AssignedFinder(std::vector<const ValueSymbol*>& out, EvalContext& eval, bool followCalls) :
+            out(out), eval(eval), followCalls(followCalls) {}
+        void handle(const VariableDeclStatement& decl) { visitLocalInitializer(decl, *this); }
         void note(const Expression& lvalue) {
-            if (auto* v = rootValueSymbol(lvalue); v && seen.insert(v).second)
-                out.push_back(v);
+            // A concatenation can write several roots. Selector indices are reads.
+            ValuePath::visitPaths(lvalue, eval, [&](const ValuePath& path) {
+                if (auto* v = path.rootSymbol(); v && seen.insert(v).second)
+                    out.push_back(v);
+            }, /*skipSelectors=*/true);
         }
         void handle(const AssignmentExpression& e) {
             note(e.left());
@@ -769,6 +754,10 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
             auto sub = std::get_if<const SubroutineSymbol*>(&call.subroutine);
             if (!sub || !*sub)
                 return;
+            // A callee may write a module-level index without taking it
+            // as an argument. Its own locals are never step candidates.
+            if (followCalls && visited.insert(*sub).second)
+                (*sub)->getBody().visit(*this);
             auto args = call.arguments();
             auto formals = (*sub)->getArguments();
             for (size_t i = 0; i < std::min(args.size(), formals.size()); i++) {
@@ -801,7 +790,7 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
     void registerLoopIndices(const ForLoopStatement& stmt,
                              std::vector<LoopIndex>& mine) {
         std::vector<const ValueSymbol*> stepped;
-        AssignedFinder f(stepped);
+        AssignedFinder f(stepped, eval, /*followCalls=*/false);
         for (auto* step : stmt.steps) {
             if (step)
                 step->visit(f);
@@ -809,18 +798,31 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
         if (stepped.empty())
             return;
         auto startOf = [&](const ValueSymbol* var) -> const Expression* {
+            const Expression* start = nullptr;
             for (auto* v : stmt.loopVars) {
+                auto* init = v->getInitializer();
                 if (v == var)
-                    return v->getInitializer();
+                    start = init;
+                else if (init && assignsIndex(*init, var))
+                    return nullptr;
             }
             for (auto* init : stmt.initializers) {
-                if (!init || init->kind != ExpressionKind::Assignment)
+                if (!init)
                     continue;
-                auto& a = init->as<AssignmentExpression>();
-                if (!a.isCompound() && rootValueSymbol(a.left()) == var)
-                    return &a.right();
+                if (init->kind == ExpressionKind::Assignment) {
+                    auto& a = init->as<AssignmentExpression>();
+                    if (!a.isCompound() && a.left().kind == ExpressionKind::NamedValue &&
+                        &a.left().as<ValueExpressionBase>().symbol == var) {
+                        if (start)
+                            return nullptr;
+                        start = &a.right();
+                        continue;
+                    }
+                }
+                if (assignsIndex(*init, var))
+                    return nullptr;
             }
-            return nullptr;
+            return start;
         };
         for (auto* var : stepped) {
             if (loopVars.insert(var).second)
@@ -828,13 +830,11 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
         }
     }
 
-    /// Whether the body moves `var` -- by assignment, by increment, or by
-    /// passing it to a formal that writes. The iteration space is a claim
-    /// about the values the index takes, and a body that moves it makes the
-    /// claim false; a false window is worse than none.
-    static bool bodyAssigns(const Statement& body, const ValueSymbol* var) {
+    /// Extra writes invalidate the progression inferred from the header.
+    template<typename NodeT>
+    bool assignsIndex(const NodeT& body, const ValueSymbol* var) {
         std::vector<const ValueSymbol*> moved;
-        AssignedFinder f(moved);
+        AssignedFinder f(moved, eval, /*followCalls=*/true);
         body.visit(f);
         return std::find(moved.begin(), moved.end(), var) != moved.end();
     }
@@ -861,13 +861,20 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
             return;
         const ValueSymbol* var = indices.front().var;
         f.iterVar = var;
-        if (bodyAssigns(stmt.body, var))
+        if (assignsIndex(stmt.body, var))
             return;
         // No start in the header, no space: taking the type's default would
         // claim an index begins at 0 when a preceding statement set it.
         if (!indices.front().init)
             return;
-        ConstantValue start = indices.front().init->eval(eval);
+        // Check the header once, before creating the local or enumerating steps.
+        if (hasUnsafeCall(*stmt.stopExpr))
+            return;
+        for (auto* step : stmt.steps) {
+            if (hasUnsafeCall(*step))
+                return;
+        }
+        ConstantValue start = evaluateConstant(*indices.front().init, eval);
         if (!start)
             return;
         ConstantValue* local = eval.createLocal(var, std::move(start));
@@ -1052,10 +1059,13 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
         // No index of its own, and the count is still the iteration space:
         // `repeat (4) q <= q + 1;` runs its body four times, which is the
         // one thing a reader of that single row needs and could not get.
-        if (ConstantValue n = stmt.count.eval(eval);
+        if (ConstantValue n = evaluateConstant(stmt.count, eval);
             n && n.isInteger() && !n.hasUnknown()) {
-            if (auto v = n.integer().as<int64_t>(); v && *v >= 0)
+            if (auto v = n.integer().as<int64_t>(); v && *v >= 0) {
                 f.iterCount = *v;
+                if (*v == 0)
+                    f.staticTaken = 0;
+            }
         }
         Level level(*this, std::move(f));
         currentBranch();

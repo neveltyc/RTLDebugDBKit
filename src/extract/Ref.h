@@ -33,6 +33,7 @@
 #include "slang/ast/expressions/MiscExpressions.h"
 #include "slang/ast/expressions/OperatorExpressions.h"
 #include "slang/ast/expressions/SelectExpressions.h"
+#include "slang/ast/statements/MiscStatements.h"
 #include "slang/ast/symbols/SubroutineSymbols.h"
 #include "slang/ast/symbols/ValueSymbol.h"
 #include "slang/ast/symbols/VariableSymbols.h"
@@ -203,24 +204,49 @@ inline uint64_t exprWidthOf(const Expression& e) {
     return e.type ? flattenedWidth(*e.type) : 0;
 }
 
-// A user function can retain static state across invocations even when
-// slang can evaluate it in a fresh constant-expression context.
-inline bool hasUserCall(const Expression& expr) {
+// slang evaluates a function in a fresh frame. That can hide state
+// retained between runtime calls, including calls in local initializers.
+inline bool hasUnsafeCall(const Expression& expr) {
     struct Calls : ASTVisitor<Calls, VisitFlags::AllGood> {
-        bool userCall = false;
-        void handle(const CallExpression& e) {
-            if (!e.isSystemCall())
-                userCall = true;
-            else
-                visitDefault(e);
+        bool unsafe = false;
+        std::set<const SubroutineSymbol*> active, checked;
+
+        void handle(const VariableDeclStatement& decl) {
+            if (decl.symbol.lifetime == VariableLifetime::Static)
+                unsafe = true;
+            else if (auto* init = decl.symbol.getInitializer())
+                init->visit(*this);
+        }
+
+        void handle(const CallExpression& call) {
+            if (unsafe)
+                return;
+            visitDefault(call);
+            if (unsafe || call.isSystemCall())
+                return;
+
+            auto* sub = std::get<const SubroutineSymbol*>(call.subroutine);
+            if (checked.count(sub))
+                return;
+            // The implicit result symbol alone does not reflect the
+            // function's default lifetime. Reject recursive call chains too.
+            if (!sub || sub->defaultLifetime != VariableLifetime::Automatic ||
+                !active.insert(sub).second) {
+                unsafe = true;
+                return;
+            }
+            sub->getBody().visit(*this);
+            active.erase(sub);
+            if (!unsafe)
+                checked.insert(sub);
         }
     } calls;
     expr.visit(calls);
-    return calls.userCall;
+    return calls.unsafe;
 }
 
 inline ConstantValue evaluateConstant(const Expression& expr, EvalContext& ctx) {
-    if (hasUserCall(expr))
+    if (hasUnsafeCall(expr))
         return {};
     return expr.eval(ctx);
 }
@@ -531,9 +557,20 @@ inline Ref narrowed(const Slot& s, const std::optional<BitRange>& span) {
     return r;
 }
 
+// slang's VariableDeclStatement does not visit its initializer. Only
+// automatic locals evaluate it on each call.
+template<typename Visitor>
+inline void visitLocalInitializer(const VariableDeclStatement& decl, Visitor& visitor) {
+    if (decl.symbol.lifetime == VariableLifetime::Automatic) {
+        if (auto* init = decl.symbol.getInitializer())
+            init->visit(visitor);
+    }
+}
+
 struct StatementRefCollector : ASTVisitor<StatementRefCollector, VisitFlags::AllGood> {
     std::vector<Ref>& out;
     explicit StatementRefCollector(std::vector<Ref>& out) : out(out) {}
+    void handle(const VariableDeclStatement& decl) { visitLocalInitializer(decl, *this); }
     void handle(const NamedValueExpression& e) { addRef(e); }
     void handle(const HierarchicalValueExpression& e) { addRef(e); }
     /// An assignment's target is written, not read. Visiting it as an
@@ -636,6 +673,7 @@ inline void collectCallReadsInto(const Expression& expr,
         std::set<const SubroutineSymbol*> visited;
         CallFinder(std::set<const SubroutineSymbol*>& active, std::vector<Ref>& out) :
             active(active), out(out) {}
+        void handle(const VariableDeclStatement& decl) { visitLocalInitializer(decl, *this); }
         void handle(const CallExpression& call) {
             visitDefault(call);
             auto sub = std::get_if<const SubroutineSymbol*>(&call.subroutine);
@@ -666,6 +704,7 @@ struct ReadCollector : public ASTVisitor<ReadCollector, VisitFlags::AllGood> {
                            std::set<const SubroutineSymbol*>& active) :
         out(out), active(active) {}
 
+    void handle(const VariableDeclStatement& decl) { visitLocalInitializer(decl, *this); }
     void handle(const NamedValueExpression& e) {
         if (!isConstantSymbol(e.symbol))
             out.push_back(&e.symbol);
