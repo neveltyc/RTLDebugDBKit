@@ -164,7 +164,7 @@ driver、load、statement 和 dependency 都落在具体 instance 上。
 | `width` | 位宽 |
 | `symbol_role` | net 或变量的声明角色 |
 | `enclosing_branch_id` | 调用发生时所在的最内层分支 |
-| `const_value` | 依赖或连接分段可静态确定的整数值，以带位宽的二进制表示 |
+| `const_value` | `v_net_dep` 和 `v_net_conn` 中的完整四态整数位串。非整数常量仍标为 `constant`，位串为 NULL |
 | `*_kind` | 对象或关系类型 |
 | `*_exact` | range / mapping 是否精确 |
 | `edge_kind` | 一跳依赖的 RTL 语义 |
@@ -307,7 +307,7 @@ db_info.schema_version
 `net_dep` · `conn_arc` · `branch_ref` · `branch_ancestor` · `module` · `inst_param` · `expr_ref` · `prim`
 
 > [!WARNING]
-> `v_conn_arc` 是内部 view，不属于公开查询接口。
+> `v_conn_arc` 和 `v_constant_repr` 是内部 view，不属于公开查询接口。
 
 数据库消费端以 [`doc/designdb-schema.md`](doc/designdb-schema.md) 为准。
 Schema 变化见 [`doc/schema-history.md`](doc/schema-history.md)。
@@ -362,9 +362,9 @@ macOS arm64 上的 Release 构建，schema v23。耗时取 5 次独立导出的�
 
 | 设计 | 定义 | 实例 | 网 | 语句 | 依赖 | Connection arcs | Trace edges | 耗时 | 数据库 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| picorv32 | 1 | 1 | 225 | 744 | 3,373 | 0 | 3,373 | 0.02 s | 0.92 MiB |
-| tinyriscv | 26 | 43 | 870 | 1,567 | 5,248 | 451 | 5,699 | 0.03 s | 1.47 MiB |
-| VeeRwolf | 101 | 3,955 | 30,358 | 16,226 | 51,926 | 28,295 | 80,221 | 0.41 s | 19.97 MiB |
+| picorv32 | 1 | 1 | 225 | 744 | 3,373 | 0 | 3,373 | 0.03 s | 0.92 MiB |
+| tinyriscv | 26 | 43 | 870 | 1,567 | 5,248 | 451 | 5,699 | 0.04 s | 1.47 MiB |
+| VeeRwolf | 101 | 3,955 | 30,358 | 16,226 | 51,926 | 28,295 | 80,221 | 0.61 s | 19.95 MiB |
 
 ```bash
 # 查看各阶段耗时

@@ -54,7 +54,7 @@ TABLES = ("module", "tree_node", "inst", "inst_param", "prim", "net", "term",
           "term_map",
           "net_conn", "conn_arc", "proc", "call_site", "stmt", "stmt_target", "assign_operand",
           "expr_ref", "proc_event", "net_dep", "hier_ref", "data_type", "file",
-          "src_file")
+          "src_file", "constant_repr")
 
 report = {
     "database": os.path.basename(path),

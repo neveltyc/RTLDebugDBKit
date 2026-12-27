@@ -1,5 +1,5 @@
-// The stable query interface: nineteen contracted views (v_conn_arc is the
-// twentieth and is scaffolding, see below), the consumption contract.
+// The stable query interface comprises nineteen views. v_conn_arc and
+// v_constant_repr are internal.
 // Their existence, column sets and order, column semantics, NULL rules and
 // row granularity are what a consumer may rely on; changing any of those --
 // adding a column included, since the version integer is the only capability
@@ -184,6 +184,15 @@ FROM term_map mp
 JOIN term t ON t.id = mp.term_id
 JOIN net n  ON n.id = mp.inner_net_id;
 
+-- Internal decoder. Only value queries expand compact fill patterns.
+CREATE VIEW v_constant_repr AS
+SELECT id,
+    CASE WHEN text = 'nonintegral' THEN NULL
+         WHEN substr(text,-2,1) = ''''
+         THEN printf('%d''b%.*c', CAST(text AS INTEGER), CAST(text AS INTEGER), substr(text,-1))
+         ELSE text END AS const_value
+FROM constant_repr;
+
 -- One row per net_conn segment: the outside of a terminal, exactly as
 -- written in the parent. Deliberately NOT composed with term_map -- this
 -- view is the fact, v_driver/v_load are the composition.
@@ -212,8 +221,9 @@ SELECT
     sf.path              AS src_path,
     c.line               AS src_line,
     c.col                AS src_col,
-    c.const_value        AS const_value
+    cv.const_value       AS const_value
 FROM net_conn c
+LEFT JOIN v_constant_repr cv ON cv.id=c.constant_repr_id
 JOIN term t              ON t.id = c.term_id
 LEFT JOIN net pn         ON pn.id = c.outer_net_id
 LEFT JOIN file f         ON f.id = c.file_id
@@ -250,15 +260,17 @@ SELECT
     d.call_site_id           AS call_site_id,
     f.path                   AS file_path,
     sf.path                  AS src_path,
-    COALESCE(s.line, p.line) AS src_line,
-    COALESCE(s.col, p.col)   AS src_col,
-    d.const_value            AS const_value
+    COALESCE(s.line, p.line, cs.line) AS src_line,
+    COALESCE(s.col, p.col, cs.col)    AS src_col,
+    cv.const_value           AS const_value
 FROM net_dep d
+LEFT JOIN v_constant_repr cv ON cv.id=d.constant_repr_id
 JOIN net tn              ON tn.id = d.tgt_net_id
 LEFT JOIN net sn         ON sn.id = d.src_net_id
 LEFT JOIN stmt s         ON s.id = d.stmt_id
 LEFT JOIN prim p    ON p.id = d.prim_id
-LEFT JOIN file f         ON f.id = COALESCE(s.file_id, p.file_id)
+LEFT JOIN call_site cs ON cs.id = d.call_site_id AND d.stmt_id IS NULL
+LEFT JOIN file f ON f.id = COALESCE(s.file_id, p.file_id, cs.file_id)
 LEFT JOIN src_file sf ON sf.id = f.src_file_id;
 
 -- NOT part of the stable contract. The composition conn_arc, v_driver and
@@ -455,9 +467,9 @@ WITH dep_normalized AS (
              WHEN d.tgt_exact = 1 AND tn.width > 0 THEN 0 END AS norm_dst_lo,
         CASE WHEN d.tgt_hi IS NOT NULL THEN d.tgt_hi
              WHEN d.tgt_exact = 1 AND tn.width > 0 THEN tn.width - 1 END AS norm_dst_hi,
-        s.file_id AS stmt_file_id,
-        s.line AS stmt_line,
-        s.col AS stmt_col,
+        COALESCE(s.file_id, cs.file_id) AS stmt_file_id,
+        COALESCE(s.line, cs.line) AS stmt_line,
+        COALESCE(s.col, cs.col) AS stmt_col,
         p.file_id AS prim_file_id,
         p.line AS prim_line,
         p.col AS prim_col
@@ -466,6 +478,7 @@ WITH dep_normalized AS (
     LEFT JOIN net sn ON sn.id = d.src_net_id
     LEFT JOIN stmt s ON s.id = d.stmt_id
     LEFT JOIN prim p ON p.id = d.prim_id
+    LEFT JOIN call_site cs ON cs.id = d.call_site_id AND d.stmt_id IS NULL
 )
 SELECT
     d.id                     AS edge_id,
@@ -628,7 +641,7 @@ SELECT
          WHEN s.stmt_kind = 'trigger' AND d.call_site_id IS s.call_site_id
               THEN 'trigger'
          WHEN d.dep_kind != 'data' THEN d.dep_kind
-         WHEN d.const_value IS NOT NULL THEN 'constant'
+         WHEN d.constant_repr_id IS NOT NULL THEN 'constant'
          ELSE 'unevaluated' END AS driver_kind,
     d.id                     AS dep_id,
     NULL                     AS conn_id,
@@ -650,8 +663,8 @@ SELECT
     d.call_site_id           AS call_site_id,
     f.path                   AS file_path,
     sf.path                  AS src_path,
-    COALESCE(s.line, p.line) AS src_line,
-    COALESCE(s.col, p.col)   AS src_col
+    COALESCE(s.line, p.line, cs.line) AS src_line,
+    COALESCE(s.col, p.col, cs.col)    AS src_col
 FROM net_dep d
 JOIN net tn              ON tn.id = d.tgt_net_id
 LEFT JOIN net sn         ON sn.id = d.src_net_id
@@ -659,7 +672,8 @@ LEFT JOIN hier_ref sh    ON sh.id = d.src_hier_ref_id
 LEFT JOIN hier_ref th    ON th.id = d.tgt_hier_ref_id
 LEFT JOIN stmt s         ON s.id = d.stmt_id
 LEFT JOIN prim p    ON p.id = d.prim_id
-LEFT JOIN file f         ON f.id = COALESCE(s.file_id, p.file_id)
+LEFT JOIN call_site cs ON cs.id = d.call_site_id AND d.stmt_id IS NULL
+LEFT JOIN file f ON f.id = COALESCE(s.file_id, p.file_id, cs.file_id)
 LEFT JOIN src_file sf ON sf.id = f.src_file_id
 UNION ALL
 SELECT
@@ -809,8 +823,8 @@ SELECT
     d.branch_id              AS branch_id,
     f.path                   AS file_path,
     sf.path                  AS src_path,
-    COALESCE(s.line, p.line) AS src_line,
-    COALESCE(s.col, p.col)   AS src_col
+    COALESCE(s.line, p.line, cs.line) AS src_line,
+    COALESCE(s.col, p.col, cs.col)    AS src_col
 FROM net_dep d
 JOIN net sn              ON sn.id = d.src_net_id
 JOIN net tn              ON tn.id = d.tgt_net_id
@@ -818,7 +832,8 @@ LEFT JOIN hier_ref th    ON th.id = d.tgt_hier_ref_id
 LEFT JOIN hier_ref sh    ON sh.id = d.src_hier_ref_id
 LEFT JOIN stmt s         ON s.id = d.stmt_id
 LEFT JOIN prim p    ON p.id = d.prim_id
-LEFT JOIN file f         ON f.id = COALESCE(s.file_id, p.file_id)
+LEFT JOIN call_site cs ON cs.id = d.call_site_id AND d.stmt_id IS NULL
+LEFT JOIN file f ON f.id = COALESCE(s.file_id, p.file_id, cs.file_id)
 LEFT JOIN src_file sf ON sf.id = f.src_file_id
 UNION ALL
 SELECT
@@ -1266,8 +1281,14 @@ SELECT
     cs.parent_call_site_id AS parent_call_site_id,
     cs.subroutine_name     AS subroutine_name,
     cs.depth               AS depth,
-    cs.enclosing_branch_id AS enclosing_branch_id
+    cs.enclosing_branch_id AS enclosing_branch_id,
+    f.path                 AS file_path,
+    sf.path                AS src_path,
+    cs.line                AS src_line,
+    cs.col                 AS src_col
 FROM call_site cs
+LEFT JOIN file f ON f.id = cs.file_id
+LEFT JOIN src_file sf ON sf.id = f.src_file_id
 JOIN inst i        ON i.id = cs.inst_id
 LEFT JOIN module m ON m.id = i.module_id;
 

@@ -171,7 +171,7 @@ Full definitions are in [`doc/designdb-schema.md`](doc/designdb-schema.md).
 | `width` | Bit width |
 | `symbol_role` | Declaration role of a net or variable |
 | `enclosing_branch_id` | Innermost branch enclosing the call |
-| `const_value` | Proven integral value for a dependency or connection segment, in sized binary form |
+| `const_value` | Full four-state integer bits on `v_net_dep` and `v_net_conn`. Nonintegral constants retain kind `constant` with NULL bits. |
 | `*_kind` | Object or relation type |
 | `*_exact` | Whether the range / mapping is exact |
 | `edge_kind` | RTL semantics of a one-hop dependency |
@@ -319,8 +319,7 @@ public base tables:
 `net_dep` · `conn_arc` · `branch_ref` · `branch_ancestor` · `module` · `inst_param` · `expr_ref` · `prim`
 
 > [!WARNING]
-> `v_conn_arc` is an internal view and is not part of the public query
-> interface.
+> `v_conn_arc` and `v_constant_repr` are internal views outside the public query interface.
 
 Consumers should treat [`doc/designdb-schema.md`](doc/designdb-schema.md) as
 authoritative. Schema changes are in
@@ -376,9 +375,9 @@ Release build on macOS arm64, schema v23. Times are medians of five fresh export
 
 | Design | Definitions | Instances | Nets | Statements | Dependencies | Connection arcs | Trace edges | Time | DB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| picorv32 | 1 | 1 | 225 | 744 | 3,373 | 0 | 3,373 | 0.02 s | 0.92 MiB |
-| tinyriscv | 26 | 43 | 870 | 1,567 | 5,248 | 451 | 5,699 | 0.03 s | 1.47 MiB |
-| VeeRwolf | 101 | 3,955 | 30,358 | 16,226 | 51,926 | 28,295 | 80,221 | 0.41 s | 19.97 MiB |
+| picorv32 | 1 | 1 | 225 | 744 | 3,373 | 0 | 3,373 | 0.03 s | 0.92 MiB |
+| tinyriscv | 26 | 43 | 870 | 1,567 | 5,248 | 451 | 5,699 | 0.04 s | 1.47 MiB |
+| VeeRwolf | 101 | 3,955 | 30,358 | 16,226 | 51,926 | 28,295 | 80,221 | 0.61 s | 19.95 MiB |
 
 ```bash
 # See per-phase timing

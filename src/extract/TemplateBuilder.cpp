@@ -1072,9 +1072,10 @@ void TemplateBuilder::buildProcedure(Build& b, const Symbol& sym, const Analyzed
     walker.truncated = &b.truncatedCalls;
     walker.callSiteSlot = &b.curCallSite;
     walker.stmtSlot = &b.curStmt;
-    walker.allocCallSite = [&b](const SubroutineSymbol& sub, int64_t depth,
-                                bool bindable, BranchId enclosing) -> int32_t {
+    walker.allocCallSite = [&](const SubroutineSymbol& sub, int64_t depth, bool bindable,
+                               BranchId enclosing, SourceLocation where) -> int32_t {
         TplCallSite cs;
+        cs.loc = locator.locate(where, procAt);
         cs.enclosingBranch = enclosing < 0 ? -1 : b.branchBase + enclosing;
         // NULL for a call in a control expression (`if (f())`): it has no
         // owning statement, and b.curStmt there is a stale earlier one.
@@ -1476,7 +1477,7 @@ void TemplateBuilder::fileAssignment(Build& b, const std::vector<TargetRecord>& 
     if (haveTarget && !anySource) {
         if (targetIdx >= 0) {
             TplDep d;
-            d.constValue = rec.constValue;
+            d.constantReprId = writer.internConstant(rec.constValue);
             d.src.net = -1;
             d.tgt.net = dstNet;
             d.stmt = stmt;
@@ -1493,7 +1494,7 @@ void TemplateBuilder::fileAssignment(Build& b, const std::vector<TargetRecord>& 
             // trace back from the far net said nothing wrote it.
             TplDep d;
             d.kind = DepKind::Data;
-            d.constValue = rec.constValue;
+            d.constantReprId = writer.internConstant(rec.constValue);
             d.sourceless = true;
             d.stmt = stmt;
             d.tgt.href = tgtHref;
@@ -1566,7 +1567,10 @@ void TemplateBuilder::fileBinding(Build& b, const BindNode& n, const TplLoc& at,
         TplDep d;
         d.tgt.net = formalNet;
         d.stmt = stmt;
-        d.constValue = constantBits(*n.actualOrigin, evalCtx);
+        const auto width = bitWidthOf(*n.formal);
+        d.constantReprId = writer.internConstant(constantText(
+            *n.actualOrigin, evalCtx, width ? std::optional(BitRange(0, width - 1)) : std::nullopt,
+            !n.formal->getType().isFourState()));
         // A guard has a call site but no statement to own a target.
         if (stmt >= 0) {
             TplStmtRef tr;

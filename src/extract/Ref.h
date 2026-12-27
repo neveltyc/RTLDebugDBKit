@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <set>
@@ -202,42 +203,130 @@ inline uint64_t exprWidthOf(const Expression& e) {
     return e.type ? flattenedWidth(*e.type) : 0;
 }
 
-/// A constant slice of a mixed concatenation can drive its own LHS target.
-inline std::string constantBits(const Expression& expr, EvalContext& ctx,
-                                std::optional<BitRange> window = std::nullopt,
-                                bool twoState = false) {
-    if (window && expr.kind == ExpressionKind::Conversion) {
-        const auto& operand = expr.as<ConversionExpression>().operand();
-        if (expr.type->isIntegral() && operand.type->isIntegral() &&
-            exprWidthOf(operand) == exprWidthOf(expr))
-            return constantBits(operand, ctx, window, twoState || !expr.type->isFourState());
+// A user function can retain static state across invocations even when
+// slang can evaluate it in a fresh constant-expression context.
+inline bool hasUserCall(const Expression& expr) {
+    struct Calls : ASTVisitor<Calls, VisitFlags::AllGood> {
+        bool userCall = false;
+        void handle(const CallExpression& e) {
+            if (!e.isSystemCall())
+                userCall = true;
+            else
+                visitDefault(e);
+        }
+    } calls;
+    expr.visit(calls);
+    return calls.userCall;
+}
+
+inline ConstantValue evaluateConstant(const Expression& expr, EvalContext& ctx) {
+    if (hasUserCall(expr))
+        return {};
+    return expr.eval(ctx);
+}
+
+inline bool signExtends(const ConversionExpression& conv) {
+    return conv.conversionKind == ConversionKind::Propagated
+               ? conv.type->isSigned() : conv.operand().type->isSigned();
+}
+
+// Evaluate only the bits that reach this target. Other concatenation
+// members may be dynamic, including bits discarded by truncation.
+inline ConstantValue evaluateWindow(const Expression& expr, EvalContext& ctx,
+                                    BitRange window) {
+    if (expr.kind == ExpressionKind::Conversion) {
+        const auto& conv = expr.as<ConversionExpression>();
+        const auto& operand = conv.operand();
+        const auto iw = exprWidthOf(operand);
+        if (expr.type->isIntegral() && operand.type->isIntegral() && iw) {
+            if (window.lo >= iw && !signExtends(conv))
+                return SVInt(bitwidth_t(window.width()), 0, false);
+            auto v = evaluateWindow(operand, ctx, BitRange(std::min(window.lo, iw - 1),
+                                                           std::min(window.hi, iw - 1)));
+            if (v.isInteger() && window.width() > v.integer().getBitWidth())
+                v = v.integer().extend(bitwidth_t(window.width()), signExtends(conv));
+            if (v.isInteger() && !expr.type->isFourState())
+                v.integer().flattenUnknowns();
+            return v;
+        }
     }
-    if (window && expr.kind == ExpressionKind::Concatenation) {
+    if (expr.kind == ExpressionKind::Replication && expr.type->isIntegral()) {
+        const auto& part = expr.as<ReplicationExpression>().concat();
+        const auto width = exprWidthOf(part);
+        if (width && window.lo / width == window.hi / width)
+            return evaluateWindow(part, ctx, BitRange(window.lo % width, window.hi % width));
+    }
+    if (expr.kind == ExpressionKind::Concatenation && expr.type->isIntegral()) {
         MsbCursor cursor(0, exprWidthOf(expr));
+        std::vector<SVInt> pieces;
         for (auto* op : elementOperands(expr)) {
             if (!op || !exprWidthOf(*op))
                 continue;
             auto part = cursor.advance(exprWidthOf(*op));
             if (!part)
                 return {};
-            if (part->lo <= window->lo && window->hi <= part->hi)
-                return constantBits(*op, ctx, BitRange(window->lo - part->lo,
-                                                       window->hi - part->lo), twoState);
+            if (part->lo > window.hi)
+                continue;
+            const auto lo = std::max(window.lo, part->lo) - part->lo;
+            const auto hi = std::min(window.hi, part->hi) - part->lo;
+            auto v = evaluateWindow(*op, ctx, BitRange(lo, hi));
+            if (!v.isInteger())
+                return {};
+            pieces.push_back(std::move(v).integer());
+            if (part->lo <= window.lo)
+                return SVInt::concat(pieces);
         }
-    }
-    auto value = expr.eval(ctx);
-    if (!value.isInteger())
         return {};
-    auto& bits = value.integer();
-    if (window) {
-        if (window->hi >= bits.getBitWidth())
-            return {};
-        bits = bits.slice(int32_t(window->hi), int32_t(window->lo));
     }
+    auto v = evaluateConstant(expr, ctx);
+    if (!v.isInteger() || window.hi >= v.integer().getBitWidth())
+        return {};
+    if (window.width() == v.integer().getBitWidth())
+        return v;
+    return v.integer().slice(int32_t(window.hi), int32_t(window.lo));
+}
+
+inline std::string constantText(const Expression& expr, EvalContext& ctx,
+                                 std::optional<BitRange> window = std::nullopt,
+                                 bool twoState = false) {
+    auto value = window && expr.type->isIntegral()
+                     ? evaluateWindow(expr, ctx, *window)
+                     : evaluateConstant(expr, ctx);
+    if (!value)
+        return {};
+    if (!value.isInteger())
+        return "nonintegral";
+
+    auto& bits = value.integer();
     if (twoState)
         bits.flattenUnknowns();
-    bits.setSigned(false);
-    return bits.toString(LiteralBase::Binary, true, SVInt::MAX_BITS);
+    const auto width = bits.getBitWidth();
+    auto text = std::to_string(width);
+    // Store uniform fills once; views expand them only on value reads.
+    if (bits.hasUnknown()) {
+        if (bits.countXs() == width)
+            return text + "'x";
+        if (bits.countZs() == width)
+            return text + "'z";
+    }
+    else {
+        if (!bits.getActiveBits())
+            return text + "'b0";
+        if (bits.countOnes() == width)
+            return text + "'1";
+    }
+    // Binary output via SVInt::toString shifts the whole value per digit.
+    int32_t i = int32_t(bits.getBitWidth()) - 1;
+    while (i > 0 && bits[i].toChar() == '0')
+        --i;
+    // A leading X or Z would otherwise extend through the omitted zeroes.
+    if (uint32_t(i + 1) < bits.getBitWidth() && bits[i].isUnknown())
+        ++i;
+    text += "'b";
+    text.reserve(text.size() + size_t(i + 1));
+    for (; i >= 0; --i)
+        text.push_back(bits[i].toChar());
+    return text;
 }
 
 /// Whether the expression *is* a reference to storage rather than a
@@ -301,6 +390,33 @@ inline const HierarchicalValueExpression* hierarchicalRoot(const Expression* e) 
     }
 }
 
+inline const Expression& lowOperand(const ConversionExpression& conv, uint64_t width) {
+    const auto& op = conv.operand();
+    if (op.kind == ExpressionKind::Replication) {
+        const auto& part = op.as<ReplicationExpression>().concat();
+        if (width <= exprWidthOf(part))
+            return part;
+    }
+    return op;
+}
+
+// Clip inside the conversion before merging into a surrounding concatenation.
+// Otherwise discarded high bits can spill into the next sibling's window.
+inline void clipSlots(std::vector<Slot>& slots, size_t first, uint64_t limit) {
+    slots.erase(std::remove_if(slots.begin() + first, slots.end(), [&](Slot& s) {
+        if (!s.pos || s.pos->hi < limit)
+            return false;
+        if (s.pos->lo >= limit)
+            return true;
+        s.pos->hi = limit - 1;
+        if (s.positional) {
+            const auto offset = s.ref.cover.isRange() ? s.ref.cover.lo() : 0;
+            s.ref.cover = BitInterval::range(offset, offset + s.pos->width() - 1);
+        }
+        return false;
+    }), slots.end());
+}
+
 /// Every reference in `expr`, tagged with the bits of the assignment it
 /// occupies. Concatenations and simple assignment patterns are positioned
 /// element by element, MSB first; conversions are transparent when width-
@@ -356,11 +472,12 @@ inline void collectSlots(const Expression& expr, EvalContext& ctx, uint64_t base
     if (expr.kind == ExpressionKind::Conversion) {
         auto& conv = expr.as<ConversionExpression>();
         const uint64_t iw = exprWidthOf(conv.operand());
-        // A streaming operand types as void, so the width test cannot admit
-        // it -- descend anyway; the branch above owns its claims.
         if (conv.operand().kind == ExpressionKind::Streaming ||
             (width && iw >= width)) {
-            collectSlots(conv.operand(), ctx, base, out, skipSelectors);
+            const auto first = out.size();
+            collectSlots(lowOperand(conv, width), ctx, base, out, skipSelectors);
+            if (iw > width)
+                clipSlots(out, first, base + width);
             return;
         }
     }
@@ -516,6 +633,7 @@ inline void collectCallReadsInto(const Expression& expr,
     struct CallFinder : ASTVisitor<CallFinder, VisitFlags::AllGood> {
         std::set<const SubroutineSymbol*>& active;
         std::vector<Ref>& out;
+        std::set<const SubroutineSymbol*> visited;
         CallFinder(std::set<const SubroutineSymbol*>& active, std::vector<Ref>& out) :
             active(active), out(out) {}
         void handle(const CallExpression& call) {
@@ -523,7 +641,7 @@ inline void collectCallReadsInto(const Expression& expr,
             auto sub = std::get_if<const SubroutineSymbol*>(&call.subroutine);
             if (!sub || !*sub)
                 return;
-            if (!active.insert(*sub).second)
+            if (active.count(*sub) || !visited.insert(*sub).second)
                 return;
             std::vector<Ref> inner;
             collectStatementRefs((*sub)->getBody(), inner);
@@ -531,7 +649,9 @@ inline void collectCallReadsInto(const Expression& expr,
                 if (!declaredInside(*r.sym, **sub))
                     out.push_back(r);
             }
-            active.erase(*sub);
+            // A shared helper's free reads apply once to this expression.
+            // Visiting each body once also bounds cycles and branching DAGs.
+            (*sub)->getBody().visit(*this);
         }
     };
     CallFinder finder(active, out);

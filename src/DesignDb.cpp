@@ -200,7 +200,7 @@ Writer::Writer(const std::string& path) {
                 &ins[InsTermMap]);
         prepare("INSERT INTO net_conn(id, outer_net_id, term_id, ordinal, conn_kind,"
                 " outer_lo, outer_hi, outer_exact, term_lo, term_hi, term_exact,"
-                " map_exact, outer_intf_inst_id, outer_hier_ref_id, file_id, line, col, const_value)"
+                " map_exact, outer_intf_inst_id, outer_hier_ref_id, file_id, line, col, constant_repr_id)"
                 " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 &ins[InsNetConn]);
         prepare("INSERT INTO proc(id, inst_id, scope_node_id, proc_kind,"
@@ -224,8 +224,8 @@ Writer::Writer(const std::string& path) {
                 " distance) VALUES(?,?,?)",
                 &ins[InsBranchAncestor]);
         prepare("INSERT INTO call_site(id, inst_id, caller_stmt_id,"
-                " parent_call_site_id, subroutine_name, depth, enclosing_branch_id)"
-                " VALUES(?,?,?,?,?,?,?)",
+                " parent_call_site_id, subroutine_name, depth, enclosing_branch_id, file_id, line, col)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?)",
                 &ins[InsCallSite]);
         prepare("INSERT INTO stmt(id, inst_id, scope_node_id, proc_id, ordinal,"
                 " sequence, stmt_kind, construct, assign_kind, delay,"
@@ -252,7 +252,7 @@ Writer::Writer(const std::string& path) {
                 " assign_operand_id, stmt_target_id, expr_ref_id, branch_id,"
                 " prim_id, src_hier_ref_id, tgt_hier_ref_id, dep_kind,"
                 " src_lo, src_hi, src_exact, tgt_lo, tgt_hi, tgt_exact, map_exact,"
-                " call_site_id, const_value)"
+                " call_site_id, constant_repr_id)"
                 " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 &ins[InsNetDep]);
         prepare("INSERT INTO hier_ref(id, inst_id, stmt_id, branch_id, path,"
@@ -436,6 +436,10 @@ int64_t Writer::internDataType(const std::string& text) {
     return internInto(db, dataTypeIds, "data_type", "text", text);
 }
 
+int64_t Writer::internConstant(const std::string& text) {
+    return internInto(db, constantIds, "constant_repr", "text", text);
+}
+
 int64_t Writer::internFile(const std::string& path) {
     return internInto(db, fileIds, "file", "path", path);
 }
@@ -591,7 +595,7 @@ void Writer::addNetConn(const NetConnRow& r) {
     bindOptId(s, 13, r.interfaceInstId);
     bindOptId(s, 14, r.hierRefId);
     bindLoc(s, 15, r.fileId, r.line, r.column);
-    bindOptText(s, 18, r.constValue);
+    bindOptId(s, 18, r.constantReprId);
     step(s);
     bumped();
 }
@@ -728,6 +732,7 @@ void Writer::addCallSite(const CallSiteRow& r) {
                       static_cast<int>(r.subroutineName.size()), SQLITE_STATIC);
     sqlite3_bind_int64(s, 6, r.depth);
     bindOptId(s, 7, r.enclosingBranchId);
+    bindLoc(s, 8, r.fileId, r.line, r.column);
     step(s);
     bumped();
 }
@@ -819,7 +824,7 @@ void Writer::addNetDep(const NetDepRow& r) {
         bindTri(s, 19, r.mappingExact);
     }
     bindOptId(s, 20, r.callSiteId);
-    bindOptText(s, 21, r.constValue);
+    bindOptId(s, 21, r.constantReprId);
     step(s);
     bumped();
 }

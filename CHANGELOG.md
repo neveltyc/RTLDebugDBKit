@@ -17,14 +17,16 @@ carries its own integer, `db_info.schema_version`, which moves independently.
 * `net.symbol_role` distinguishes design objects, block locals, subroutine
   arguments, locals and return variables. `call_site.enclosing_branch_id`
   identifies the active branch even for calls inside conditions.
-* `net_dep.const_value` and `net_conn.const_value` record sized binary
-  values. Drivers and connections with no named source or proven integral
-  value can now report `unevaluated` instead of `constant`.
+* `v_net_dep.const_value` and `v_net_conn.const_value` expose sized binary
+  values. Repeated values share storage across assignments and ports.
+  Nonintegral constants retain their classification with a NULL bit string.
+  Expressions without a recorded source or proven value report `unevaluated`.
 
 ### Fixed
 
 * Preserve call-site IDs on argument bindings in conditions and track
   nested calls and calls in net declaration initializers.
+* Preserve caller locations and nested function reads in conditions and arguments.
 * Correct selected port mappings, alias slices, call output writes,
   generate scope ownership and unpacked package variable widths.
 

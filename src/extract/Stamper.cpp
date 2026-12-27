@@ -354,6 +354,9 @@ private:
                 stampId(base.callSite, cs.parentCallSite);
             row.subroutineName = cs.subName;
             row.depth = cs.depth;
+            row.fileId = cs.loc.fileId;
+            row.line = cs.loc.line;
+            row.column = cs.loc.column;
             row.enclosingBranchId = stampId(base.branch, cs.enclosingBranch);
             writer.addCallSite(row);
         }
@@ -454,7 +457,7 @@ private:
             row.targetExact = d.tgtR.exact;
             row.mappingExact = d.mappingExact;
             row.callSiteId = stampId(base.callSite, d.callSite);
-            row.constValue = d.constValue;
+            row.constantReprId = d.constantReprId;
             writer.addNetDep(row);
         }
         stats.deps += inlineIdx;
@@ -632,7 +635,7 @@ private:
             row.fileId = conn.loc.fileId;
             row.line = conn.loc.line;
             row.column = conn.loc.column;
-            row.constValue = conn.constValue;
+            row.constantReprId = conn.constantReprId;
             writer.addNetConn(row);
             stats.conns++;
         }
@@ -698,7 +701,7 @@ private:
             row.fileId = conn.loc.fileId;
             row.line = conn.loc.line;
             row.column = conn.loc.column;
-            row.constValue = conn.constValue;
+            row.constantReprId = conn.constantReprId;
             writer.addNetConn(row);
             stats.conns++;
         }
@@ -922,7 +925,7 @@ private:
             row.mappingExact = d.mappingExact;
             row.callSiteId =
                 stampId(job.base.callSite, d.callSite);
-            row.constValue = d.constValue;
+            row.constantReprId = d.constantReprId;
             writer.addNetDep(row);
             stats.deps++;
         }

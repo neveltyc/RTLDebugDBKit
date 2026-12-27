@@ -18,7 +18,7 @@ void TemplateBuilder::collectConnRefs(const Expression& expr, EvalContext& ctx,
     auto pushSourceless = [&]() {
         ConnRef cr;
         if (!degraded)
-            cr.constValue = constantBits(expr, ctx, std::nullopt, twoState);
+            cr.constValue = constantText(expr, ctx, std::nullopt, twoState);
         if (!degraded && width) {
             cr.winLo = base;
             cr.winHi = base + width - 1;
@@ -84,6 +84,12 @@ void TemplateBuilder::collectConnRefs(const Expression& expr, EvalContext& ctx,
                 collectConnRefs(rep.concat(), ctx, out, 0, true, twoState);
                 return;
             }
+            // Repeating a constant creates one value, regardless of the
+            // number of copies. Only repeated references need per-copy arcs.
+            if (evaluateConstant(rep.concat(), ctx)) {
+                pushSourceless();
+                return;
+            }
             uint64_t cursor = base + width;
             for (uint64_t k = 0; k < width / cw; k++) {
                 cursor -= cw;
@@ -94,14 +100,65 @@ void TemplateBuilder::collectConnRefs(const Expression& expr, EvalContext& ctx,
         case ExpressionKind::Conversion: {
             auto& conv = expr.as<ConversionExpression>();
             const uint64_t iw = exprWidthOf(conv.operand());
+            const bool integral = expr.type->isIntegral() && conv.operand().type->isIntegral();
+            if (!degraded && iw != width && integral && width) {
+                // A resized literal concatenation represents one converted value.
+                auto value = constantText(expr, ctx, BitRange(0, width - 1), twoState);
+                if (!value.empty()) {
+                    ConnRef cr;
+                    cr.constValue = std::move(value);
+                    cr.winLo = base;
+                    cr.winHi = base + width - 1;
+                    cr.windowExact = true;
+                    out.push_back(std::move(cr));
+                    return;
+                }
+            }
             const size_t first = out.size();
-            collectConnRefs(conv.operand(), ctx, out,
-                            iw == width ? base : 0,
-                            degraded || iw != width, twoState || !expr.type->isFourState());
-            // Preserve the conversion's result (including extension and
-            // two-state coercion), not the unconverted literal.
-            if (!degraded && out.size() == first + 1 && !out.back().ref.sym)
-                out.back().constValue = constantBits(expr, ctx, std::nullopt, twoState);
+            collectConnRefs(conv.operand(), ctx, out, base,
+                            degraded || !integral, twoState || !expr.type->isFourState());
+            if (degraded)
+                return;
+            if (!integral) {
+                if (out.size() == first + 1 && !out.back().ref.sym)
+                    out.back().constValue = constantText(expr, ctx);
+                return;
+            }
+            if (iw == width || !width)
+                return;
+
+            // Unsigned widening inserts a zero segment. Signed widening
+            // extends the dependency of the segment carrying the sign bit.
+            if (width > iw && !signExtends(conv)) {
+                ConnRef pad;
+                pad.winLo = base + iw;
+                pad.winHi = base + width - 1;
+                pad.windowExact = true;
+                pad.constValue = std::to_string(width - iw) + "'b0";
+                out.insert(out.begin() + first, std::move(pad));
+            }
+            const auto limit = base + width;
+            auto begin = out.begin() + first;
+            out.erase(std::remove_if(begin, out.end(), [&](ConnRef& cr) {
+                if (!cr.windowExact)
+                    return false;
+                if (cr.winLo >= limit)
+                    return true;
+                const bool extend = width > iw && cr.winHi + 1 == base + iw &&
+                                    signExtends(conv);
+                if (cr.winHi >= limit || extend) {
+                    if (cr.positional && !extend) {
+                        auto slot = Slot::at(cr.ref, BitRange(cr.winLo, cr.winHi), true);
+                        cr.ref = narrowed(slot, BitRange(cr.winLo, limit - 1));
+                    }
+                    cr.winHi = limit - 1;
+                    if (!cr.ref.sym)
+                        cr.constValue = constantText(expr, ctx,
+                            BitRange(cr.winLo - base, width - 1), twoState);
+                }
+                cr.positional = false;
+                return false;
+            }), out.end());
             return;
         }
         case ExpressionKind::Assignment:
@@ -375,8 +432,8 @@ void TemplateBuilder::buildInstanceConns(Build& b, const InstanceSymbol& child, 
         collectConnRefs(*connExpr, evalCtx, nets);
         if (nets.empty()) {
             TplConn tc;
-            tc.constValue = constantBits(*connExpr, evalCtx);
-            tc.kind = tc.constValue.empty() ? ConnKind::Unevaluated : ConnKind::Constant;
+            tc.constantReprId = writer.internConstant(constantText(*connExpr, evalCtx));
+            tc.kind = tc.constantReprId ? ConnKind::Constant : ConnKind::Unevaluated;
             tc.childTerm = termIdx;
             tc.ordinal = nextOrdinal();
             tc.termExact = 1;   // the whole formal, trivially
@@ -392,8 +449,7 @@ void TemplateBuilder::buildInstanceConns(Build& b, const InstanceSymbol& child, 
         // walk positions elements against the wrong width and claims a
         // one-to-one mapping across a truncation. The declared terminal
         // width is the authority; when the two disagree, every element's
-        // position is unstatable and no mapping is per-bit -- the same
-        // degradation a width-changing conversion already gets.
+        // position is unstatable without an explicit conversion.
         const int64_t declaredWidth = slotWidth;
         const bool widthMismatch =
             formalWidth && declaredWidth > 0 &&
@@ -423,8 +479,8 @@ void TemplateBuilder::buildInstanceConns(Build& b, const InstanceSymbol& child, 
             }
             if (!cn.ref.sym) {
                 if (!widthMismatch && (!inArray || exprWidthOf(*connExpr) == uint64_t(slotWidth)))
-                    tc.constValue = std::move(cn.constValue);
-                tc.kind = tc.constValue.empty() ? ConnKind::Unevaluated : ConnKind::Constant;
+                    tc.constantReprId = writer.internConstant(cn.constValue);
+                tc.kind = tc.constantReprId ? ConnKind::Constant : ConnKind::Unevaluated;
                 c.conns.push_back(std::move(tc));
                 continue;
             }
@@ -577,8 +633,8 @@ void TemplateBuilder::buildUnresolvedConns(Build& b, const UninstantiatedDefSymb
         collectConnRefs(*expr, evalCtx, nets);
         if (nets.empty()) {
             TplConn tc;
-            tc.constValue = constantBits(*expr, evalCtx);
-            tc.kind = tc.constValue.empty() ? ConnKind::Unevaluated : ConnKind::Constant;
+            tc.constantReprId = writer.internConstant(constantText(*expr, evalCtx));
+            tc.kind = tc.constantReprId ? ConnKind::Constant : ConnKind::Unevaluated;
             tc.childTerm = termSlot;
             tc.loc = at;
             c.conns.push_back(std::move(tc));
@@ -592,8 +648,8 @@ void TemplateBuilder::buildUnresolvedConns(Build& b, const UninstantiatedDefSymb
             tc.loc = at;
             // No formal knowledge: the terminal side stays NULL.
             if (!cn.ref.sym) {
-                tc.constValue = std::move(cn.constValue);
-                tc.kind = tc.constValue.empty() ? ConnKind::Unevaluated : ConnKind::Constant;
+                tc.constantReprId = writer.internConstant(cn.constValue);
+                tc.kind = tc.constantReprId ? ConnKind::Constant : ConnKind::Unevaluated;
                 c.conns.push_back(std::move(tc));
                 continue;
             }

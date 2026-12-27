@@ -32,7 +32,7 @@ No database is upgraded in place: a version bump means re-exporting the RTL.
 
 ## Tables
 
-Twenty-seven tables in six groups. Every relationship is a foreign key: a
+Twenty-eight tables in six groups. Every relationship is a foreign key: a
 column named `<x>_id` holds the primary key of another table, and nowhere
 else does `_id` appear. The map (arrow points from the table that carries
 the key to the table it references; `╌╌` marks the two same-id subtype
@@ -44,6 +44,7 @@ flowchart LR
     src_file[src_file]
     file[file]
     data_type[data_type]
+    constant_repr[constant_repr]
     db_info[db_info]
   end
   subgraph hierarchy
@@ -91,6 +92,8 @@ flowchart LR
   term --> inst
   term_map -->|term_id| term
   term_map -->|inner_net_id| net
+  net_conn -.-> constant_repr
+  net_dep -.-> constant_repr
   net_conn -->|term_id| term
   net_conn -->|outer_net_id| net
   net_conn -.->|outer_hier_ref_id| hier_ref
@@ -108,6 +111,7 @@ flowchart LR
   branch_ancestor --> branch
   branch_ref -->|net_id| net
   call_site -->|inst_id| inst
+  call_site -.-> file
   call_site -.->|caller_stmt_id| stmt
   call_site -.->|enclosing_branch_id| branch
   call_site -.->|parent| call_site
@@ -144,6 +148,7 @@ does not apply to); solid edges are always present.
 | | `src_file` | one file slang read, with its SHA-256 | — |
 | | `file` | one working-dir-relative path rows carry | `src_file_id → src_file` |
 | | `data_type` | one interned type text | — |
+| | `constant_repr` | one shared representation of a constant | — |
 | hierarchy | `module` | one source definition | `file_id → file` |
 | | `tree_node` | one level of the elaborated tree | `parent_node_id → tree_node` |
 | | `inst` | one module/interface/program instance occurrence | `id → tree_node`, `module_id → module`, `parent_inst_id → inst` |
@@ -152,9 +157,9 @@ does not apply to); solid edges are always present.
 | objects | `net` | one connectable object of one occurrence | `inst_id → inst`, `scope_node_id → tree_node`, `data_type_id → data_type` |
 | | `term` | one terminal on one occurrence's boundary | `inst_id → inst`, `data_type_id → data_type` |
 | | `term_map` | one segment of a terminal's inside | `term_id → term`, `inner_net_id → net` |
-| | `net_conn` | one segment of a terminal's outside | `term_id → term`, `outer_net_id → net`, `outer_intf_inst_id → inst`, `outer_hier_ref_id → hier_ref` |
+| | `net_conn` | one segment of a terminal's outside | `term_id → term`, `outer_net_id → net`, `outer_intf_inst_id → inst`, `outer_hier_ref_id → hier_ref`, `constant_repr_id → constant_repr` |
 | statements | `proc` | one always/initial/final block | `inst_id → inst`, `scope_node_id → tree_node` |
-| | `call_site` | one subroutine-body expansion (a call) | `inst_id → inst`, `caller_stmt_id → stmt`, `parent_call_site_id → call_site`, `enclosing_branch_id → branch` |
+| | `call_site` | one subroutine-body expansion (a call) | `inst_id → inst`, `caller_stmt_id → stmt`, `parent_call_site_id → call_site`, `enclosing_branch_id → branch`, `file_id → file` |
 | | `branch` | one gating level | `inst_id → inst`, `parent_branch_id → branch`, `proc_id → proc`, `call_site_id → call_site`, `iter_net_id → net` |
 | | `branch_label` | one label of a case item, evaluated | `branch_id → branch` |
 | | `branch_ref` | one read of a level's condition | `branch_id → branch`, `net_id → net` |
@@ -164,7 +169,7 @@ does not apply to); solid edges are always present.
 | | `assign_operand` | one assignment right-hand-side reference | `stmt_id → stmt`, `net_id → net` |
 | | `expr_ref` | one non-operand read of a statement, classified by role | `stmt_id → stmt`, `net_id → net` |
 | | `proc_event` | one edge event triggered or waited on | `proc_id → proc`, `stmt_id → stmt`, `net_id → net` |
-| dataflow | `net_dep` | one net-to-net dependency occurrence | `src_net_id`/`tgt_net_id → net`, `stmt_id → stmt`, `branch_id → branch`, `prim_id → prim`, `call_site_id → call_site`, `assign_operand_id`, `stmt_target_id`, `expr_ref_id`, `src_hier_ref_id`/`tgt_hier_ref_id → hier_ref` |
+| dataflow | `net_dep` | one net-to-net dependency occurrence | `src_net_id`/`tgt_net_id → net`, `stmt_id → stmt`, `branch_id → branch`, `prim_id → prim`, `call_site_id → call_site`, `assign_operand_id`, `stmt_target_id`, `expr_ref_id`, `src_hier_ref_id`/`tgt_hier_ref_id → hier_ref`, `constant_repr_id → constant_repr` |
 | | `conn_arc` | one directed, traversable terminal crossing | `src_net_id`/`dst_net_id → net`, `conn_id → net_conn`, `term_map_id → term_map` |
 | boundary | `hier_ref` | one reference that leaves its instance | `inst_id → inst`, `stmt_id → stmt`, `branch_id → branch`, `resolved_net_id → net` |
 
@@ -301,29 +306,27 @@ business, and the two relations are kept apart so neither side's window is
 mistaken for the other's.
 
 **`net_conn`** — the OUTSIDE of a terminal (VPI's highConn): what the
-parent wired to it, one row per atomic segment. Each concatenation element
-and each replication copy is its own row with its own window of the formal
-— `.q({2{r}})` is two rows whose windows tile `q`. `conn_kind` decides
+parent wired to it, one row per atomic segment. Replicated signals have
+one segment per copy, so `.q({2{r}})` tiles `q` with two rows. A replicated
+constant or a fully constant resized input is a single value. `conn_kind` decides
 which outer column is set — the kind first, then its pointer:
 
 | conn_kind | outer end | |
 |---|---|---|
 | `signal` | `outer_net_id` | a net of the parent instance |
-| `constant` | — | an integral tie-off with a proven `const_value` |
-| `unevaluated` | — | no net source and no proven integral value, e.g. `$urandom()` |
+| `constant` | `constant_repr_id` | a proven constant, including aggregates |
+| `unevaluated` | — | no net source and no proven value, e.g. `$urandom()` |
 | `unconnected` | — | recorded, not omitted: absence would also mean "the exporter did not get this far". Claimed only for a pin the parent left empty — a connection whose shape this schema cannot spell (a sequence expression against a black box) records the nets it reaches as `expression_operand` instead |
 | `expression_operand` | `outer_net_id` or `outer_hier_ref_id` | the actual is an expression; this row is one net it reads. `.en(state == RUN)` samples `state` but does not alias it to `en`; `map_exact` is 0 by construction |
 | `interface` | `outer_intf_inst_id` | the bound interface instance, through pass-through chains: a grandchild handed the parent's own interface port resolves to the instance the parent was handed. An interface ARRAY port binds one element per segment, in declaration order — the leaves, for a multi-dimensional one — as a concatenated actual does on an ordinary port. It resolves through a pass-through chain like a scalar, including where the port is fed by a slice of a wider array, in which case the segment a row reads is not the one it occupies. NULL where the segment has no per-occurrence object at all. No dataflow arc pretends to cross an interface binding |
 | `external_reference` | `outer_hier_ref_id` | tied to something with no name in the parent (`.p(u.g[7:4])`); the reference says what, with `access='connect'`. It crosses like any other connection once the reference resolves — with a `map_exact` of its own, so the arc is traceable bit by bit — while a tie to something with no row of its own (`.a(cu_glob)`, a `$unit` item) stays a recorded connection with no arc |
 
-Width degradation: when the connection expression's width and the declared
-terminal width disagree (an output narrower than the net it drives arrives
-as a plain assignment with no conversion node), every element's position is
-unstatable and no mapping is per-bit — `term_exact=0`, `map_exact=0`,
-the same degradation a width-changing conversion gets. Instance-array
-elements share the whole array's connection expression and degrade the same
-way. Connections to an unresolved instance have no formal to measure
-against: their terminal side is NULL and `map_exact` NULL.
+An explicit integral conversion clips discarded high segments, adds a zero
+segment for unsigned widening or extends the segment carrying the sign bit.
+Resized signal segments have conservative bit correspondence. Without an
+explicit conversion, a width mismatch loses positional precision. Instance
+arrays also degrade when the expression is shared. An unresolved instance
+has no formal width, so terminal ranges and `map_exact` are NULL.
 
 ### Statements
 
@@ -428,7 +431,7 @@ An index is not a `data` or `control` dependency source and never an
 `t(i)` is a `procedure` dependency onto the formal.
 
 **`call_site`** — `id, inst_id, caller_stmt_id, parent_call_site_id,
-subroutine_name, depth, enclosing_branch_id`. One row per subroutine-body expansion, i.e. per
+subroutine_name, depth, enclosing_branch_id, file_id, line, col`. One row per subroutine-body expansion, i.e. per
 call. It exists because a body is walked once per call site and the formal
 net is shared: without a per-call tag, a cone mixes the calls. Every `stmt`
 and `net_dep` a body walk produced points here through `call_site_id`;
@@ -556,7 +559,17 @@ never the four-way cross product. `dep_kind`, and what must be set
 | `alias` | an `alias` statement binds them into one object | `stmt_id`, and both an `stmt_target_id` and an `assign_operand_id`, since every name an alias binds is written and read at once. One row per ordered pair: `alias a = b = c;` binds every pair mutually rather than in a chain, so it is six rows, not two. `map_exact` is 1 — an alias is bit for bit by definition — unless a side could not be narrowed. |
 | `procedure` | a call binds them | actual to formal by argument direction, formal to actual for outputs; `stmt_id` the calling statement (NULL for a call in a control expression), `expr_ref_id` (role `call_argument`) or `src_hier_ref_id` on the reading side |
 
-**Constant values.** `net_dep.const_value` and `net_conn.const_value` are
+**Constant values.** A non-NULL `constant_repr_id` on `net_dep` or `net_conn`
+identifies a proven constant. `constant_repr(id, text)` interns the representation
+across both tables. Integer keys include width and all four states. Uniform
+ones, X and Z use compact width-plus-fill codes. The shared `nonintegral`
+marker records successful evaluation without storing a value, so matching
+IDs do not establish equality for real, string or aggregate values.
+Calls to user functions are conservatively excluded from constant evaluation
+because they can retain state. Elaborated parameters remain eligible.
+
+Read `v_net_dep.const_value` and `v_net_conn.const_value` for the expanded
+integer results. These are
 unsigned, sized binary bit patterns (e.g. `8'b101`, `4'b0xz1`) after
 elaboration and conversion, with leading zeros optionally omitted.
 NULL means no proven integral value for this row. X and Z are literal bits.
@@ -755,6 +768,7 @@ asserts all of it on every export. Ground rules:
   `count(v_conn_arc)` to that same overlap — so a fault inside the
   composition breaks a count even though both composite views would still
   self-reconcile.
+* `v_constant_repr` is an internal decoder. Read the public views for bit strings.
 * `v_conn_arc` exists in the file but is NOT contract: it is the scaffolding
   the physical arc build and compatibility views share, may change or vanish
   without a version bump, and consumers must not query it.
@@ -840,8 +854,9 @@ src_exact, tgt_net_id, tgt_inst_id, tgt_name, tgt_lo,
 tgt_hi, tgt_exact, stmt_id, assign_operand_id, stmt_target_id,
 expr_ref_id, branch_id, prim_id, src_hier_ref_id,
 tgt_hier_ref_id, dep_kind, map_exact, call_site_id, file_path, src_path,
-src_line, src_col, const_value`. Location is the statement's, or the
-primitive's for a primitive arc. A row whose `src_inst_id` and
+src_line, src_col, const_value`. Location comes from the statement, the
+primitive, or the call for a statement-less binding. The same rule applies
+to `v_driver`, `v_load` and `v_trace_edge`. A row whose `src_inst_id` and
 `tgt_inst_id` differ crossed by name; the `*_hier_ref_id` column on
 that end names the reference it went through. `call_site_id` is set when
 the row belongs to a binding or an expanded subroutine body.
@@ -914,7 +929,7 @@ rest of the reference is `v_hier_ref`. `driver_kind`:
 * `constant` — use `dep_id` or `conn_id` to read the source row's
   `const_value`. A constant argument drives the formal. For a call in a
   condition only `call_site_id` identifies the call.
-* `unevaluated` — an expression without a net source or proven integral
+* `unevaluated` — an expression without a recorded net source or proven
   value. The driver remains visible with NULL `driver_net_id`.
 * `external` — the source is a reference this export has no net row for:
   a `$unit` item, an upward name the search declined.
@@ -1107,7 +1122,8 @@ both ends of `branch_ancestor`.
 
 **`v_call_site`** — one row per subroutine-body expansion: `call_site_id,
 inst_id, module_id, module_name, caller_stmt_id, parent_call_site_id,
-subroutine_name, depth, enclosing_branch_id`. Statements and dependencies
+subroutine_name, depth, enclosing_branch_id, file_path, src_path, src_line,
+src_col`. Location identifies the call expression. Statements and dependencies
 name their expansion directly. `v_stmt_target` and `v_stmt_operand` inherit
 the statement's site. See *Tracing across calls*.
 

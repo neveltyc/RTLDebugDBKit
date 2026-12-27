@@ -20,13 +20,17 @@ instance-level object model the field reference documents.
 
 * `net` and `v_net` append `symbol_role` for design declarations, block
   locals and subroutine formals, locals and return variables.
-* `call_site` and `v_call_site` append `enclosing_branch_id`. Bindings in
+* `call_site` and `v_call_site` add `enclosing_branch_id` and source location.
+  Statement-less bindings use the call location in dependency views. Bindings in
   conditions retain `net_dep.call_site_id` with NULL `stmt_id`, including
   constant arguments with no statement target. Nested calls and calls in
   net initializers retain their own caller context.
-* `net_dep`, `net_conn`, `v_net_dep` and `v_net_conn` append `const_value`.
+* `net_dep` and `net_conn` append `constant_repr_id` referencing the shared
+  `constant_repr` table. `v_net_dep` and `v_net_conn` append `const_value`.
   `net_conn.conn_kind` and `v_driver.driver_kind` distinguish `constant`
-  from `unevaluated` for expressions with no named source.
+  (including nonintegral values) from `unevaluated`. Replicated constants
+  and fully constant resized inputs use one segment. Mixed inputs retain
+  surviving segments and account for extension bits.
 
 ## v22
 
