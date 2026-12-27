@@ -300,7 +300,9 @@ int32_t TemplateBuilder::addHierRef(Build& b, bool isWrite, const Ref& r,
                                ofLevel ? branch : -1);
     if (auto it = b.hierSeen.find(key); it != b.hierSeen.end())
         return it->second;
-    std::string text = canonicalPath(r.origin, eval);
+    std::string text = canonicalPath(r.origin, [&](const Expression& index) {
+        return evaluateConstant(index, eval);
+    });
     if (text.empty())
         text = normalizedText(r.origin, sourceManager);
     // The symbol knows its own name, and that is always a usable path.

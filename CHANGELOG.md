@@ -30,6 +30,8 @@ carries its own integer, `db_info.schema_version`, which moves independently.
 * Evaluate stateless automatic functions in configuration tests and constant
   drivers. Keep loop counts unknown when calls can retain state, and mark
   zero-count repeat bodies unreachable.
+* Keep drivers and loads visible on all possible bits when a runtime index
+  calls a function that can retain state. Preserve known outer selections.
 * Correct selected port mappings, alias slices, call output writes,
   generate scope ownership and unpacked package variable widths.
 

@@ -48,6 +48,7 @@ MODES = {
     "binding": "binding_top",
     "constant": "constant_top",
     "folding": "folding",
+    "selectors": "selectors",
     "package": "package_top",
     "xmr": "xmr_top",
     "external": "tb_top",
@@ -4173,6 +4174,53 @@ if mode == "external":
         SELECT count(*) FROM v_driver
         WHERE signal_name IN ('o','nib') AND driver_kind='constant'""") == 0,
           "and no external source is misreported as a constant")
+
+if mode == "selectors":
+    reads = con.execute("""
+        SELECT tgt_name,src_lo,src_hi,src_exact,map_exact FROM v_net_dep
+        WHERE src_name IN ('bank','mem','rec','v','data','items') AND tgt_name!='written'
+        ORDER BY tgt_name,src_exact""").fetchall()
+    expected = {
+        "upper": (4, 7), "variable_idx": (4, 7), "field_bit": (2, 5),
+        "from_mem": (0, 3), "oob": (4, 7),
+    }
+    dynamic = ["rd", "part", "down", "nonstatic", "nested", "mixed",
+               "via_call", "pass.bit_in", "xmr", "member", "predicate", "active_and"]
+    want = [(name, lo, hi, 0, 0) for name, (lo, hi) in expected.items()]
+    want.extend((name, None, None, 0, 0) for name in dynamic)
+    want.extend([("mixed", 3, 3, 1, 0), ("safe_fn", 2, 2, 1, 1),
+                 ("type_query", 1, 1, 1, 1), ("skipped", 2, 2, 1, 1),
+                 ("skipped_or", 1, 1, 1, 1), ("skipped_and", 0, 0, 1, 1),
+                 ("fixed_range", 1, 2, 1, 1), ("fixed_width", 1, 2, 1, 1),
+                 ("safe_param", 2, 2, 1, 1), ("lanes[0].selected", 0, 0, 1, 1),
+                 ("lanes[1].selected", 1, 1, 1, 1)])
+    check(reads == sorted(want, key=lambda r: (r[0], r[3])),
+          "each read retains only the safe prefix of its own selection", str(reads))
+    check(one("""
+        SELECT count(*) FROM v_driver WHERE signal_name='y4' AND driver_name='a'
+          AND signal_exact=0 AND map_kind='inexact'
+          AND (signal_lo IS NULL OR 1 BETWEEN signal_lo AND signal_hi)""") == 1,
+          "a stateful LHS index keeps the driver visible at bit 1")
+    check(one("""
+        SELECT count(*) FROM v_load WHERE signal_name='v' AND load_name='rd'
+          AND signal_exact=0 AND map_kind='inexact'
+          AND (signal_lo IS NULL OR 1 BETWEEN signal_lo AND signal_hi)""") == 1,
+          "a stateful RHS index keeps the load visible at bit 1")
+    check(one("""
+        SELECT count(*) FROM v_trace_edge e JOIN net n ON n.id=e.dst_net_id
+        WHERE n.name IN ('y4','written') AND e.dst_lo IS NULL AND e.dst_hi IS NULL
+          AND e.map_kind='inexact' AND e.edge_kind='data'""") == 2,
+          "bit and indexed part writes have no false pruning window")
+    check(one("""
+        SELECT count(*) FROM v_trace_edge e JOIN net n ON n.id=e.dst_net_id
+        WHERE n.name IN ('d','xmr') AND e.src_lo IS NULL AND e.src_hi IS NULL
+          AND e.map_kind='inexact'""") == 2,
+          "port and cross-instance reads use the same bounds")
+    check(one("""
+        SELECT count(*) FROM v_driver WHERE signal_name='member'
+          AND driver_ref='source.items[flip()].field' AND driver_exact=0
+          AND driver_lo IS NULL AND driver_hi IS NULL""") == 1,
+          "a hierarchical spelling cannot invent a fixed element")
 
 if mode == "folding":
     verdicts = con.execute("""

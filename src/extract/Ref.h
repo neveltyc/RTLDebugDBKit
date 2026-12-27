@@ -26,6 +26,7 @@
 #include "slang/ast/ASTVisitor.h"
 #include "slang/ast/EvalContext.h"
 #include "slang/ast/Expression.h"
+#include "slang/ast/SystemSubroutine.h"
 #include "slang/ast/ValuePath.h"
 #include "slang/ast/expressions/AssignmentExpressions.h"
 #include "slang/ast/expressions/CallExpression.h"
@@ -108,15 +109,43 @@ inline uint64_t bitWidthOf(const ValueSymbol& sym) {
     return flattenedWidth(sym.getType());
 }
 
-/// Builds a Ref from one of slang's value paths; nullopt when the path has
-/// no root symbol to refer to.
-inline std::optional<Ref> refOf(const ValuePath& path) {
-    const ValueSymbol* sym = path.rootSymbol();
+inline bool hasUnsafeCall(const Expression& expr);
+
+// ValuePath can fold stateful calls in a fresh frame. Walk its static
+// prefix towards the root so the last unsafe selector cuts off all
+// selections depending on it, even when the full path is already dynamic.
+inline const Expression* safePrefix(const ValuePath& path) {
+    const Expression* prefix = path.lsp;
+    // An out-of-bounds result can make slang discard the prefix entirely.
+    auto it = path.lsp ? ValuePath::iterator(path.lsp) : path.begin();
+    for (; it != path.end(); ++it) {
+        if (it->kind == ExpressionKind::ElementSelect) {
+            const auto& sel = it->as<ElementSelectExpression>();
+            if (hasUnsafeCall(sel.selector()))
+                prefix = &sel.value();
+        }
+        else if (it->kind == ExpressionKind::RangeSelect) {
+            const auto& sel = it->as<RangeSelectExpression>();
+            // Only the base of an indexed part-select is evaluated at runtime.
+            if (sel.getSelectionKind() != RangeSelectionKind::Simple && hasUnsafeCall(sel.left()))
+                prefix = &sel.value();
+        }
+    }
+    return prefix;
+}
+
+inline std::optional<Ref> refOf(const ValuePath& original, EvalContext& ctx) {
+    const ValueSymbol* sym = original.rootSymbol();
     if (!sym)
         return std::nullopt;
+    const auto* prefix = safePrefix(original);
+    std::optional<ValuePath> shortened;
+    if (prefix != original.lsp)
+        shortened.emplace(*prefix, ctx);
+    const auto& path = shortened ? *shortened : original;
     Ref r;
     r.sym = sym;
-    r.origin = path.fullExpr;
+    r.origin = original.fullExpr;
     if (!path.lsp)
         return r;
     // The bounds must span what the reference names. slang computes them by
@@ -132,7 +161,7 @@ inline std::optional<Ref> refOf(const ValuePath& path) {
     const uint64_t spanned = path.lspBounds.second - path.lspBounds.first + 1;
     if (named && named != spanned)
         return r;
-    r.exact = path.isFullyStatic();
+    r.exact = path.lsp == original.fullExpr;
     r.cover = BitInterval::forBounds(path.lspBounds.first, path.lspBounds.second,
                                      bitWidthOf(*sym));
     return r;
@@ -148,7 +177,7 @@ inline void collectRefs(const Expression& expr, EvalContext& ctx, std::vector<Re
     ValuePath::visitPaths(
         expr, ctx,
         [&](const ValuePath& path) {
-            auto r = refOf(path);
+            auto r = refOf(path, ctx);
             if (!r)
                 return;
             if (isConstantSymbol(*r->sym)) {
@@ -218,11 +247,46 @@ inline bool hasUnsafeCall(const Expression& expr) {
                 init->visit(*this);
         }
 
+        void handle(const BinaryExpression& expr) {
+            expr.left().visit(*this);
+            if (unsafe)
+                return;
+            if (OpInfo::isShortCircuit(expr.op)) {
+                const auto* lhs = expr.left().getConstant();
+                if (lhs && *lhs && (expr.op == BinaryOperator::LogicalOr
+                                       ? lhs->isTrue() : lhs->isFalse()))
+                    return;
+            }
+            expr.right().visit(*this);
+        }
+
+        void handle(const ConditionalExpression& cond) {
+            if (const auto* side = cond.knownSide()) {
+                // The predicate itself can be the unsafe call.
+                for (const auto& test : cond.conditions)
+                    test.expr->visit(*this);
+                side->visit(*this);
+            }
+            else
+                visitDefault(cond);
+        }
+
         void handle(const CallExpression& call) {
             if (unsafe)
                 return;
+            if (call.isSystemCall()) {
+                const auto& sys = *std::get<CallExpression::SystemCallInfo>(call.subroutine).subroutine;
+                call.visitExprsNoArgs(*this);
+                size_t i = 0;
+                for (auto* arg : call.arguments()) {
+                    if (!sys.isArgUnevaluated(i) || !arg->type->isFixedSize())
+                        arg->visit(*this);
+                    ++i;
+                }
+                return;
+            }
             visitDefault(call);
-            if (unsafe || call.isSystemCall())
+            if (unsafe)
                 return;
 
             auto* sub = std::get<const SubroutineSymbol*>(call.subroutine);

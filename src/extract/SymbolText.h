@@ -16,7 +16,6 @@
 #include <vector>
 
 #include "slang/ast/ASTVisitor.h"
-#include "slang/ast/EvalContext.h"
 #include "slang/ast/Expression.h"
 #include "slang/ast/Scope.h"
 #include "slang/ast/Symbol.h"
@@ -36,6 +35,7 @@
 #include "slang/numeric/SVInt.h"
 #include "slang/syntax/SyntaxNode.h"
 #include "slang/text/SourceManager.h"
+#include "slang/util/Function.h"
 
 #include "extract/ir/Vocab.h"
 
@@ -127,7 +127,8 @@ inline std::string escapedSegment(std::string_view t) {
 /// written, with every select resolved to the constant it elaborated to.
 /// Generate-loop references may share source spelling but resolve to different
 /// instances; macro-assembled references may span source buffers.
-inline std::string canonicalPath(const Expression* e, EvalContext& eval) {
+inline std::string canonicalPath(const Expression* e,
+                                 function_ref<ConstantValue(const Expression&)> eval) {
     for (;;) {
         if (e && e->kind == ExpressionKind::ElementSelect)
             e = &e->as<ElementSelectExpression>().value();
@@ -214,7 +215,7 @@ inline std::string canonicalPath(const Expression* e, EvalContext& eval) {
                 auto& sel = x->as<ElementSelectExpression>();
                 if (!self(self, &sel.value()))
                     return false;
-                auto cv = sel.selector().eval(eval);
+                auto cv = eval(sel.selector());
                 if (!cv)
                     return false;   // a runtime index names no one element
                 out += '[';

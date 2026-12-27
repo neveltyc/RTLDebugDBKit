@@ -404,9 +404,9 @@ user functions it reaches are automatic, have no static locals and form an
 acyclic call graph. This includes calls in arguments and local initializers.
 A runtime input can still prevent evaluation. Already elaborated parameter
 values remain usable. The same rule applies to driver values, `if` conditions,
-`case` selectors and labels, and loop bounds. An unsafe selector or label
-leaves the case arm verdicts unknown. Each label's own value is evaluated
-independently.
+`case` selectors and labels, loop bounds and runtime bit indices. An unsafe
+case selector or label leaves the case arm verdicts unknown. Each label's
+own value is evaluated independently.
 
 The **iteration space** on a loop level says what the index runs over:
 
@@ -739,6 +739,15 @@ names it — so its window and `map_exact` are set beside a NULL
 is a separate operand: `raddr` has its own data dependency onto `out`. A
 tracer following `exact=0` through `mem` admits every writer of `mem`; the
 flag marks the hop where bit precision is lost.
+
+For a bit index or the base of an indexed part-select (`+:` or `-:`),
+a call that may retain state ends the static prefix. On
+`logic [1:0][3:0] bank`, `bank[1][flip()]` retains offsets 4–7 as an
+upper bound. `bank[flip()][i]` has no narrower bound than the whole net,
+even if evaluating `flip()` once returned zero. This applies to reads
+and writes. Fixed part-select bounds and indexed widths are elaborated
+constants. A fixed-size type query such as `$bits(flip())` does not
+evaluate the call.
 
 ## The stable query interface
 

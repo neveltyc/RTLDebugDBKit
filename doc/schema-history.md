@@ -35,6 +35,8 @@ instance-level object model the field reference documents.
   retained function state and recursion. A known zero repeat count marks
   its body unreachable. Automatic local initializers contribute free reads
   to the caller, and extra index writes prevent loop enumeration.
+* Runtime selectors with potentially stateful calls keep only the safe
+  prefix as an inexact bound, including across ports and hierarchical reads.
 
 ## v22
 
