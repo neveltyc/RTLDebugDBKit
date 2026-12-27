@@ -399,9 +399,17 @@ marks the `then` level 0. A dead-code filter excludes a statement whose
 level chain holds any `static_taken=0`; a parameterisation is per variant,
 so the two `EN` values mark opposite arms.
 
-**Function calls.** The exporter lets slang evaluate an expression when all
-user functions it reaches are automatic, have no static locals and form an
-acyclic call graph. This includes calls in arguments and local initializers.
+**Function calls.** Before asking slang to evaluate an expression, the
+exporter checks nested calls, including arguments and local initializers.
+Recursive calls and automatic functions with static locals prevent folding.
+
+A function with static lifetime may fold if all its arguments are inputs,
+it has no local variables, and its only statement is an unconditional `return expr` or
+blocking assignment to the entire result. The expression must not depend
+on the previous result. A sequential `begin ... end` around this statement
+is allowed. This covers Verilog index helpers such as `idx = r*4+c`.
+Conditional, partial and compound result assignments remain conservative.
+
 A runtime input can still prevent evaluation. Already elaborated parameter
 values remain usable. The same rule applies to driver values, `if` conditions,
 `case` selectors and labels, loop bounds and runtime bit indices. An unsafe

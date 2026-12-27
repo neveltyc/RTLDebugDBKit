@@ -37,6 +37,8 @@ instance-level object model the field reference documents.
   to the caller, and extra index writes prevent loop enumeration.
 * Runtime selectors with potentially stateful calls keep only the safe
   prefix as an inexact bound, including across ports and hierarchical reads.
+  Single-expression functions with static lifetime can retain precise indices
+  when the result is independent of prior calls.
 
 ## v22
 

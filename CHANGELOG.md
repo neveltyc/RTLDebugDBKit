@@ -31,7 +31,8 @@ carries its own integer, `db_info.schema_version`, which moves independently.
   drivers. Keep loop counts unknown when calls can retain state, and mark
   zero-count repeat bodies unreachable.
 * Keep drivers and loads visible on all possible bits when a runtime index
-  calls a function that can retain state. Preserve known outer selections.
+  calls a function that can retain state. Preserve known outer selections
+  and exact indices from simple, stateless Verilog functions.
 * Correct selected port mappings, alias slices, call output writes,
   generate scope ownership and unpacked package variable widths.
 

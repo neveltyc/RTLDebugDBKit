@@ -34,6 +34,7 @@
 #include "slang/ast/expressions/MiscExpressions.h"
 #include "slang/ast/expressions/OperatorExpressions.h"
 #include "slang/ast/expressions/SelectExpressions.h"
+#include "slang/ast/statements/LoopStatements.h"
 #include "slang/ast/statements/MiscStatements.h"
 #include "slang/ast/symbols/SubroutineSymbols.h"
 #include "slang/ast/symbols/ValueSymbol.h"
@@ -233,12 +234,50 @@ inline uint64_t exprWidthOf(const Expression& e) {
     return e.type ? flattenedWidth(*e.type) : 0;
 }
 
+// A static function may retain its result. A single unconditional full
+// write needs only its RHS checked for reads of the previous result.
+inline const Expression* singleResultExpr(const SubroutineSymbol& sub) {
+    if (!sub.returnValVar)
+        return nullptr;
+    for (auto* arg : sub.getArguments()) {
+        if (arg->direction != ArgumentDirection::In)
+            return nullptr;
+    }
+
+    const Statement* stmt = &sub.getBody();
+    for (;;) {
+        if (auto* list = stmt->as_if<StatementList>(); list && list->list.size() == 1)
+            stmt = list->list.front();
+        else if (auto* block = stmt->as_if<BlockStatement>();
+                 block && block->blockKind == StatementBlockKind::Sequential)
+            stmt = &block->body;
+        else
+            break;
+    }
+    if (auto* ret = stmt->as_if<ReturnStatement>())
+        return ret->expr;
+    auto* body = stmt->as_if<ExpressionStatement>();
+    if (!body)
+        return nullptr;
+    auto* assign = body->expr.as_if<AssignmentExpression>();
+    if (!assign || assign->isCompound() || assign->isNonBlocking() || assign->timingControl)
+        return nullptr;
+    auto* lhs = assign->left().as_if<NamedValueExpression>();
+    return lhs && &lhs->symbol == sub.returnValVar ? &assign->right() : nullptr;
+}
+
 // slang evaluates a function in a fresh frame. That can hide state
 // retained between runtime calls, including calls in local initializers.
 inline bool hasUnsafeCall(const Expression& expr) {
     struct Calls : ASTVisitor<Calls, VisitFlags::AllGood> {
         bool unsafe = false;
         std::set<const SubroutineSymbol*> active, checked;
+        const VariableSymbol* staticResult = nullptr;
+
+        void handle(const NamedValueExpression& value) {
+            if (&value.symbol == staticResult)
+                unsafe = true;
+        }
 
         void handle(const VariableDeclStatement& decl) {
             if (decl.symbol.lifetime == VariableLifetime::Static)
@@ -292,14 +331,20 @@ inline bool hasUnsafeCall(const Expression& expr) {
             auto* sub = std::get<const SubroutineSymbol*>(call.subroutine);
             if (checked.count(sub))
                 return;
-            // The implicit result symbol alone does not reflect the
-            // function's default lifetime. Reject recursive call chains too.
-            if (!sub || sub->defaultLifetime != VariableLifetime::Automatic ||
-                !active.insert(sub).second) {
+            if (!sub || !active.insert(sub).second) {
                 unsafe = true;
                 return;
             }
-            sub->getBody().visit(*this);
+            if (sub->defaultLifetime == VariableLifetime::Automatic)
+                sub->getBody().visit(*this);
+            else if (auto* result = singleResultExpr(*sub)) {
+                const auto* saved = staticResult;
+                staticResult = sub->returnValVar;
+                result->visit(*this);
+                staticResult = saved;
+            }
+            else
+                unsafe = true;
             active.erase(sub);
             if (!unsafe)
                 checked.insert(sub);

@@ -49,6 +49,7 @@ MODES = {
     "constant": "constant_top",
     "folding": "folding",
     "selectors": "selectors",
+    "indexfn": "indexfn",
     "package": "package_top",
     "xmr": "xmr_top",
     "external": "tb_top",
@@ -4174,6 +4175,33 @@ if mode == "external":
         SELECT count(*) FROM v_driver
         WHERE signal_name IN ('o','nib') AND driver_kind='constant'""") == 0,
           "and no external source is misreported as a constant")
+
+if mode == "indexfn":
+    drivers = con.execute("""
+        SELECT signal_lo, signal_hi, driver_lo, driver_hi, map_kind
+        FROM v_driver WHERE signal_name='out' AND driver_name='in'
+        ORDER BY signal_lo""").fetchall()
+    check(drivers == [(4*r+c, 4*r+c, 4*c+r, 4*c+r, "exact")
+                      for r in range(4) for c in range(4)],
+          "every generated transpose bit maps to its own source", str(drivers))
+    check(one("""
+        SELECT count(*) FROM v_driver WHERE signal_name='out'
+          AND (signal_lo IS NULL OR 5 BETWEEN signal_lo AND signal_hi)""") == 1,
+          "out[5] has one possible driver")
+    check(one("""
+        SELECT count(*) FROM v_driver WHERE signal_name='d' AND driver_name='in'
+          AND driver_lo=6 AND driver_hi=6 AND map_kind='exact'""") == 1,
+          "a package function selects bit 6 across the port")
+    check(one("""
+        SELECT count(*) FROM v_driver WHERE signal_name='crossed' AND driver_ref='u.m'
+          AND driver_lo=5 AND driver_hi=5 AND map_kind='exact'""") == 1,
+          "a nested index function retains a hierarchical bit selection")
+    check(one("""
+        SELECT count(DISTINCT signal_name) FROM v_driver WHERE driver_name='in'
+          AND signal_name IN ('feedback','chained','conditional','retained',
+                              'old_read','slice_only','update')
+          AND driver_lo IS NULL AND driver_hi IS NULL AND map_kind='inexact'""") == 7,
+          "previous results, conditional writes and retained locals remain dynamic")
 
 if mode == "selectors":
     reads = con.execute("""
