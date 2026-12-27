@@ -104,7 +104,7 @@ sqlite3 -box design.db "SELECT * FROM v_db_info;"
 
 ## 数据库
 
-当前 schema version：**23**
+工具版本 **0.3.2**，数据库 schema 版本 **23**。
 
 RTLDebugDBKit 保存的是 **instance-level design**。
 
@@ -362,9 +362,9 @@ macOS arm64 上的 Release 构建，schema v23。耗时取 5 次独立导出的�
 
 | 设计 | 定义 | 实例 | 网 | 语句 | 依赖 | Connection arcs | Trace edges | 耗时 | 数据库 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| picorv32 | 1 | 1 | 225 | 744 | 3,373 | 0 | 3,373 | 0.01 s | 0.92 MiB |
+| picorv32 | 1 | 1 | 225 | 744 | 3,373 | 0 | 3,373 | 0.02 s | 0.92 MiB |
 | tinyriscv | 26 | 43 | 870 | 1,567 | 5,248 | 451 | 5,699 | 0.03 s | 1.47 MiB |
-| VeeRwolf | 101 | 3,955 | 30,358 | 16,226 | 51,926 | 28,295 | 80,221 | 0.37 s | 19.97 MiB |
+| VeeRwolf | 101 | 3,955 | 30,358 | 16,226 | 51,926 | 28,295 | 80,221 | 0.41 s | 19.97 MiB |
 
 ```bash
 # 查看各阶段耗时

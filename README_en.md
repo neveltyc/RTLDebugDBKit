@@ -110,7 +110,7 @@ sqlite3 -box design.db "SELECT * FROM v_db_info;"
 
 ## The database
 
-Current schema version: **23**
+Tool version **0.3.2** uses database schema **23**.
 
 RTLDebugDBKit stores an **instance-level design**.
 
@@ -376,9 +376,9 @@ Release build on macOS arm64, schema v23. Times are medians of five fresh export
 
 | Design | Definitions | Instances | Nets | Statements | Dependencies | Connection arcs | Trace edges | Time | DB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| picorv32 | 1 | 1 | 225 | 744 | 3,373 | 0 | 3,373 | 0.01 s | 0.92 MiB |
+| picorv32 | 1 | 1 | 225 | 744 | 3,373 | 0 | 3,373 | 0.02 s | 0.92 MiB |
 | tinyriscv | 26 | 43 | 870 | 1,567 | 5,248 | 451 | 5,699 | 0.03 s | 1.47 MiB |
-| VeeRwolf | 101 | 3,955 | 30,358 | 16,226 | 51,926 | 28,295 | 80,221 | 0.37 s | 19.97 MiB |
+| VeeRwolf | 101 | 3,955 | 30,358 | 16,226 | 51,926 | 28,295 | 80,221 | 0.41 s | 19.97 MiB |
 
 ```bash
 # See per-phase timing

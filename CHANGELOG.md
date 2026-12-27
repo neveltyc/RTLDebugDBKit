@@ -7,6 +7,27 @@ carries its own integer, `db_info.schema_version`, which moves independently.
 
 ## [Unreleased]
 
+## [0.3.2] — 2026-12-28
+
+### Changed
+
+* The exporter writes schema v23. Re-export RTL and use a reader that
+  supports v23. See [schema history](doc/schema-history.md#v23) for the
+  column and value-domain changes.
+* `net.symbol_role` distinguishes design objects, block locals, subroutine
+  arguments, locals and return variables. `call_site.enclosing_branch_id`
+  identifies the active branch even for calls inside conditions.
+* `net_dep.const_value` and `net_conn.const_value` record sized binary
+  values. Drivers and connections with no named source or proven integral
+  value can now report `unevaluated` instead of `constant`.
+
+### Fixed
+
+* Preserve call-site IDs on argument bindings in conditions and track
+  nested calls and calls in net declaration initializers.
+* Correct selected port mappings, alias slices, call output writes,
+  generate scope ownership and unpacked package variable widths.
+
 ## [0.3.1] — 2026-09-29
 
 ### Changed
