@@ -202,6 +202,44 @@ inline uint64_t exprWidthOf(const Expression& e) {
     return e.type ? flattenedWidth(*e.type) : 0;
 }
 
+/// A constant slice of a mixed concatenation can drive its own LHS target.
+inline std::string constantBits(const Expression& expr, EvalContext& ctx,
+                                std::optional<BitRange> window = std::nullopt,
+                                bool twoState = false) {
+    if (window && expr.kind == ExpressionKind::Conversion) {
+        const auto& operand = expr.as<ConversionExpression>().operand();
+        if (expr.type->isIntegral() && operand.type->isIntegral() &&
+            exprWidthOf(operand) == exprWidthOf(expr))
+            return constantBits(operand, ctx, window, twoState || !expr.type->isFourState());
+    }
+    if (window && expr.kind == ExpressionKind::Concatenation) {
+        MsbCursor cursor(0, exprWidthOf(expr));
+        for (auto* op : elementOperands(expr)) {
+            if (!op || !exprWidthOf(*op))
+                continue;
+            auto part = cursor.advance(exprWidthOf(*op));
+            if (!part)
+                return {};
+            if (part->lo <= window->lo && window->hi <= part->hi)
+                return constantBits(*op, ctx, BitRange(window->lo - part->lo,
+                                                       window->hi - part->lo), twoState);
+        }
+    }
+    auto value = expr.eval(ctx);
+    if (!value.isInteger())
+        return {};
+    auto& bits = value.integer();
+    if (window) {
+        if (window->hi >= bits.getBitWidth())
+            return {};
+        bits = bits.slice(int32_t(window->hi), int32_t(window->lo));
+    }
+    if (twoState)
+        bits.flattenUnknowns();
+    bits.setSigned(false);
+    return bits.toString(LiteralBase::Binary, true, SVInt::MAX_BITS);
+}
+
 /// Whether the expression *is* a reference to storage rather than a
 /// computation over one; selects and width-preserving conversions are
 /// transparent, everything else answers no.

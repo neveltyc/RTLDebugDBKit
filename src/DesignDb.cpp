@@ -186,8 +186,8 @@ Writer::Writer(const std::string& path) {
                 " VALUES(?,?,?,?,?,?,?)",
                 &ins[InsPrimitive]);
         prepare("INSERT INTO net(id, inst_id, scope_node_id, name, decl_kind,"
-                " data_type_id, width, is_implicit, file_id, line, col)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                " data_type_id, width, is_implicit, file_id, line, col, symbol_role)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                 &ins[InsNet]);
         prepare("INSERT INTO term(id, inst_id, name, term_kind, direction,"
                 " data_type_id, width, ordinal, modport, file_id, line, col)"
@@ -200,8 +200,8 @@ Writer::Writer(const std::string& path) {
                 &ins[InsTermMap]);
         prepare("INSERT INTO net_conn(id, outer_net_id, term_id, ordinal, conn_kind,"
                 " outer_lo, outer_hi, outer_exact, term_lo, term_hi, term_exact,"
-                " map_exact, outer_intf_inst_id, outer_hier_ref_id, file_id, line, col)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " map_exact, outer_intf_inst_id, outer_hier_ref_id, file_id, line, col, const_value)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 &ins[InsNetConn]);
         prepare("INSERT INTO proc(id, inst_id, scope_node_id, proc_kind,"
                 " ordinal, file_id, line, col)"
@@ -224,8 +224,8 @@ Writer::Writer(const std::string& path) {
                 " distance) VALUES(?,?,?)",
                 &ins[InsBranchAncestor]);
         prepare("INSERT INTO call_site(id, inst_id, caller_stmt_id,"
-                " parent_call_site_id, subroutine_name, depth)"
-                " VALUES(?,?,?,?,?,?)",
+                " parent_call_site_id, subroutine_name, depth, enclosing_branch_id)"
+                " VALUES(?,?,?,?,?,?,?)",
                 &ins[InsCallSite]);
         prepare("INSERT INTO stmt(id, inst_id, scope_node_id, proc_id, ordinal,"
                 " sequence, stmt_kind, construct, assign_kind, delay,"
@@ -252,8 +252,8 @@ Writer::Writer(const std::string& path) {
                 " assign_operand_id, stmt_target_id, expr_ref_id, branch_id,"
                 " prim_id, src_hier_ref_id, tgt_hier_ref_id, dep_kind,"
                 " src_lo, src_hi, src_exact, tgt_lo, tgt_hi, tgt_exact, map_exact,"
-                " call_site_id)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " call_site_id, const_value)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 &ins[InsNetDep]);
         prepare("INSERT INTO hier_ref(id, inst_id, stmt_id, branch_id, path,"
                 " access, resolved_net_id, lo, hi, is_exact,"
@@ -520,6 +520,7 @@ void Writer::addNet(const NetRow& r) {
     bindOptId(s, 6, r.dataTypeId);
     bindOptWidth(s, 7, r.width);
     sqlite3_bind_int(s, 8, r.isImplicit ? 1 : 0);
+    sqlite3_bind_text(s, 12, r.symbolRole, -1, SQLITE_STATIC);
     bindLoc(s, 9, r.fileId, r.line, r.column);
     step(s);
     bumped();
@@ -590,6 +591,7 @@ void Writer::addNetConn(const NetConnRow& r) {
     bindOptId(s, 13, r.interfaceInstId);
     bindOptId(s, 14, r.hierRefId);
     bindLoc(s, 15, r.fileId, r.line, r.column);
+    bindOptText(s, 18, r.constValue);
     step(s);
     bumped();
 }
@@ -725,6 +727,7 @@ void Writer::addCallSite(const CallSiteRow& r) {
     sqlite3_bind_text(s, 5, r.subroutineName.c_str(),
                       static_cast<int>(r.subroutineName.size()), SQLITE_STATIC);
     sqlite3_bind_int64(s, 6, r.depth);
+    bindOptId(s, 7, r.enclosingBranchId);
     step(s);
     bumped();
 }
@@ -815,11 +818,8 @@ void Writer::addNetDep(const NetDepRow& r) {
         bindRange(s, 16, r.targetBits, r.targetExact);
         bindTri(s, 19, r.mappingExact);
     }
-    // A call site tags a statement's dataflow, so a row with no statement
-    // carries none -- the argument bindings of a call in a control
-    // expression (`if (f(x))`) have stmt_id NULL and get call_site_id NULL
-    // with it, rather than a tag pointing into a call that owns no statement.
-    bindOptId(s, 20, r.stmtId ? r.callSiteId : 0);
+    bindOptId(s, 20, r.callSiteId);
+    bindOptText(s, 21, r.constValue);
     step(s);
     bumped();
 }

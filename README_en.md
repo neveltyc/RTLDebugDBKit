@@ -5,7 +5,7 @@
 <p>
   <img alt="Release" src="https://img.shields.io/github/v/release/neveltyc/RTLDebugDBKit?sort=semver&style=flat-square&color=3366cc">
   <img alt="CI" src="https://img.shields.io/github/actions/workflow/status/neveltyc/RTLDebugDBKit/ci.yml?branch=main&style=flat-square&label=CI">
-  <img alt="schema" src="https://img.shields.io/badge/schema-v22-3366cc?style=flat-square">
+  <img alt="schema" src="https://img.shields.io/badge/schema-v23-3366cc?style=flat-square">
   <img alt="slang" src="https://img.shields.io/badge/slang-v11.0-3366cc?style=flat-square">
   <img alt="license" src="https://img.shields.io/badge/license-BSD--3--Clause-3366cc?style=flat-square">
 </p>
@@ -110,7 +110,7 @@ sqlite3 -box design.db "SELECT * FROM v_db_info;"
 
 ## The database
 
-Current schema version: **22**
+Current schema version: **23**
 
 RTLDebugDBKit stores an **instance-level design**.
 
@@ -169,6 +169,9 @@ Full definitions are in [`doc/designdb-schema.md`](doc/designdb-schema.md).
 | `src_path` | Source file |
 | `src_line`, `src_col` | Source location |
 | `width` | Bit width |
+| `symbol_role` | Declaration role of a net or variable |
+| `enclosing_branch_id` | Innermost branch enclosing the call |
+| `const_value` | Proven integral value for a dependency or connection segment, in sized binary form |
 | `*_kind` | Object or relation type |
 | `*_exact` | Whether the range / mapping is exact |
 | `edge_kind` | RTL semantics of a one-hop dependency |
@@ -309,7 +312,7 @@ The schema version:
 db_info.schema_version
 ```
 
-Schema v22 publishes **19 public `v_*` views**.
+Schema v23 publishes **19 public `v_*` views**.
 
 Prefer a view for ordinary queries. A few relations are exposed directly as
 public base tables:
@@ -369,13 +372,13 @@ rtldbgdb-elab.log
 
 ## Performance
 
-Release build, macOS arm64, schema v22:
+Release build on macOS arm64, schema v23. Times are medians of five fresh exports.
 
 | Design | Definitions | Instances | Nets | Statements | Dependencies | Connection arcs | Trace edges | Time | DB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| picorv32 | 1 | 1 | 225 | 744 | 3,373 | 0 | 3,373 | 0.02 s | 0.91 MB |
-| tinyriscv | 26 | 43 | 870 | 1,567 | 5,248 | 451 | 5,699 | 0.03 s | 1.45 MB |
-| VeeRwolf | 101 | 3,955 | 30,358 | 16,226 | 51,926 | 28,295 | 80,221 | 0.35 s | 19.66 MB |
+| picorv32 | 1 | 1 | 225 | 744 | 3,373 | 0 | 3,373 | 0.01 s | 0.92 MiB |
+| tinyriscv | 26 | 43 | 870 | 1,567 | 5,248 | 451 | 5,699 | 0.03 s | 1.47 MiB |
+| VeeRwolf | 101 | 3,955 | 30,358 | 16,226 | 51,926 | 28,295 | 80,221 | 0.37 s | 19.97 MiB |
 
 ```bash
 # See per-phase timing

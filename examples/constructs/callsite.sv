@@ -19,10 +19,7 @@ module callsite_top(input logic g1, input logic g2,
     task automatic bump(input logic [7:0] v);
         r = v;                 // the body's write, walked once per call site
     endtask
-    // A call in a CONTROL EXPRESSION: `pick` is called in the condition, so
-    // its binding has no owning statement. Its call_site carries a NULL
-    // caller_stmt_id and its argument binding carries a NULL call_site_id --
-    // a call site never tags a statement-less row.
+    // The condition has no caller statement, but its binding has a call site.
     function automatic logic pick(input logic [7:0] v);
         return v != 8'h00;
     endfunction

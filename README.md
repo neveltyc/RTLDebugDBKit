@@ -5,7 +5,7 @@
 <p>
   <img alt="Release" src="https://img.shields.io/github/v/release/neveltyc/RTLDebugDBKit?sort=semver&style=flat-square&color=3366cc">
   <img alt="CI" src="https://img.shields.io/github/actions/workflow/status/neveltyc/RTLDebugDBKit/ci.yml?branch=main&style=flat-square&label=CI">
-  <img alt="schema" src="https://img.shields.io/badge/schema-v22-3366cc?style=flat-square">
+  <img alt="schema" src="https://img.shields.io/badge/schema-v23-3366cc?style=flat-square">
   <img alt="slang" src="https://img.shields.io/badge/slang-v11.0-3366cc?style=flat-square">
   <img alt="license" src="https://img.shields.io/badge/license-BSD--3--Clause-3366cc?style=flat-square">
 </p>
@@ -104,7 +104,7 @@ sqlite3 -box design.db "SELECT * FROM v_db_info;"
 
 ## 数据库
 
-当前 schema version：**22**
+当前 schema version：**23**
 
 RTLDebugDBKit 保存的是 **instance-level design**。
 
@@ -162,6 +162,9 @@ driver、load、statement 和 dependency 都落在具体 instance 上。
 | `src_path` | 源文件 |
 | `src_line`, `src_col` | 源码位置 |
 | `width` | 位宽 |
+| `symbol_role` | net 或变量的声明角色 |
+| `enclosing_branch_id` | 调用发生时所在的最内层分支 |
+| `const_value` | 依赖或连接分段可静态确定的整数值，以带位宽的二进制表示 |
 | `*_kind` | 对象或关系类型 |
 | `*_exact` | range / mapping 是否精确 |
 | `edge_kind` | 一跳依赖的 RTL 语义 |
@@ -298,7 +301,7 @@ Schema version：
 db_info.schema_version
 ```
 
-当前 schema v22 有 **19 个公开 `v_*` view**。
+当前 schema v23 有 **19 个公开 `v_*` view**。
 
 常规查询优先使用 view。部分关系直接通过公开基表提供：
 `net_dep` · `conn_arc` · `branch_ref` · `branch_ancestor` · `module` · `inst_param` · `expr_ref` · `prim`
@@ -355,13 +358,13 @@ rtldbgdb-elab.log
 
 ## 性能
 
-Release build，macOS arm64，schema v22：
+macOS arm64 上的 Release 构建，schema v23。耗时取 5 次独立导出的中位数。
 
 | 设计 | 定义 | 实例 | 网 | 语句 | 依赖 | Connection arcs | Trace edges | 耗时 | 数据库 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| picorv32 | 1 | 1 | 225 | 744 | 3,373 | 0 | 3,373 | 0.02 s | 0.91 MB |
-| tinyriscv | 26 | 43 | 870 | 1,567 | 5,248 | 451 | 5,699 | 0.03 s | 1.45 MB |
-| VeeRwolf | 101 | 3,955 | 30,358 | 16,226 | 51,926 | 28,295 | 80,221 | 0.35 s | 19.66 MB |
+| picorv32 | 1 | 1 | 225 | 744 | 3,373 | 0 | 3,373 | 0.01 s | 0.92 MiB |
+| tinyriscv | 26 | 43 | 870 | 1,567 | 5,248 | 451 | 5,699 | 0.03 s | 1.47 MiB |
+| VeeRwolf | 101 | 3,955 | 30,358 | 16,226 | 51,926 | 28,295 | 80,221 | 0.37 s | 19.97 MiB |
 
 ```bash
 # 查看各阶段耗时

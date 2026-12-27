@@ -16,6 +16,18 @@ the folded model -- rows hung off a module rather than an instance -- whose
 tables (`edge`, `assignment`, `symbol`, `port`, `child`) v10 replaced with the
 instance-level object model the field reference documents.
 
+## v23
+
+* `net` and `v_net` append `symbol_role` for design declarations, block
+  locals and subroutine formals, locals and return variables.
+* `call_site` and `v_call_site` append `enclosing_branch_id`. Bindings in
+  conditions retain `net_dep.call_site_id` with NULL `stmt_id`, including
+  constant arguments with no statement target. Nested calls and calls in
+  net initializers retain their own caller context.
+* `net_dep`, `net_conn`, `v_net_dep` and `v_net_conn` append `const_value`.
+  `net_conn.conn_kind` and `v_driver.driver_kind` distinguish `constant`
+  from `unevaluated` for expressions with no named source.
+
 ## v22
 
 v22 surfaces the normalized precision on the composite views so a consumer of

@@ -124,6 +124,7 @@ private:
 struct TargetRecord {
     Ref dst;
     std::vector<PairedSrc> pairs;
+    std::string constValue;
 };
 
 /// One assignment statement and every target it writes: `{a, b} = {x, y}` is
@@ -155,9 +156,6 @@ struct BindNode {
     bool reads = false;
     bool writes = false;
     bool bindable = true;
-    /// The actual is a constant, so `pair` names no source: the formal
-    /// is tied off rather than fed by a net.
-    bool constantActual = false;
     slang::SourceRange where;
 };
 

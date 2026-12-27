@@ -70,8 +70,20 @@ public:
         std::string rel;
         if (!relativePath(sym, prefix, rel))
             return -1;
+        SymbolRole role = SymbolRole::Design;
         for (const Scope* s = sym.getParentScope(); s;) {
             auto& owner = s->asSymbol();
+            if (owner.kind == SymbolKind::StatementBlock && role == SymbolRole::Design)
+                role = SymbolRole::BlockLocal;
+            if (owner.kind == SymbolKind::Subroutine) {
+                const auto& sub = owner.as<SubroutineSymbol>();
+                if (sym.kind == SymbolKind::FormalArgument)
+                    role = SymbolRole::Formal;
+                else if (sub.returnValVar == &sym)
+                    role = SymbolRole::Return;
+                else
+                    role = SymbolRole::Local;
+            }
             if (owner.kind == SymbolKind::InstanceBody) {
                 if (&owner != &body.asSymbol())
                     return -1;
@@ -80,6 +92,7 @@ public:
             s = owner.getParentScope();
         }
         TplNet net;
+        net.role = role;
         net.scope = scopeForSymbol(sym);
         net.name = std::move(rel);
         net.declKind = declarationKindOf(sym);

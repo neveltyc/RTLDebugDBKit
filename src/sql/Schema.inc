@@ -218,7 +218,8 @@ CREATE TABLE net(
     is_implicit      INTEGER NOT NULL CHECK(is_implicit IN (0,1)),
     file_id          INTEGER REFERENCES file(id),
     line             INTEGER,
-    col              INTEGER);
+    col              INTEGER,
+    symbol_role      TEXT NOT NULL);
 
 -- One terminal: a port on an instance's boundary. The root instance's
 -- terminals are the design's top-level ports; a child's are the pins its
@@ -268,6 +269,7 @@ CREATE TABLE term_map(
 -- rows whose windows tile q. conn_kind decides which columns apply:
 --
 --   signal              outer_net_id names a net of the PARENT instance.
+--   unevaluated         no net source and no proven integral value.
 --   constant            a tie-off; no net, but the window is kept so the
 --                       formal's bits tile rather than leaving a gap that
 --                       reads as an exporter bug.
@@ -304,6 +306,7 @@ CREATE TABLE net_conn(
     file_id            INTEGER REFERENCES file(id),
     line               INTEGER,
     col                INTEGER,
+    const_value        TEXT,
     UNIQUE(term_id, ordinal));
 
 -- One directed, traversable crossing between nets on opposite sides of a
@@ -354,7 +357,8 @@ CREATE TABLE call_site(
     caller_stmt_id       INTEGER REFERENCES stmt(id),
     parent_call_site_id  INTEGER REFERENCES call_site(id),
     subroutine_name      TEXT NOT NULL,
-    depth                INTEGER NOT NULL);
+    depth                INTEGER NOT NULL,
+    enclosing_branch_id  INTEGER REFERENCES branch(id));
 
 -- One level of the gating context a statement sits under: an `if` arm, a
 -- case point, one case arm, a loop body. `parent_branch_id` chains them
@@ -624,10 +628,9 @@ CREATE TABLE proc_event(
 --   data       an assignment moves it: stmt_id, and per end either the
 --              local reference (assign_operand_id / stmt_target_id) or
 --              the hierarchical one (src_hier_ref_id / tgt_hier_ref_id).
---              src_net_id NULL with no source reference of either kind is
---              a constant driver (`q <= 8'h0`) -- the row still names the
---              statement, which is what a driver query reports; every
---              src_* column is NULL with it. src_net_id NULL WITH
+--              const_value records a proven integral value on a source-less
+--              row. A guard's argument binding names just the call site,
+--              with no statement or target reference. src_net_id NULL WITH
 --              src_hier_ref_id is an external driver: the reference did
 --              not resolve to a net row, the source range survives, and
 --              v_driver reports 'external'.
@@ -689,7 +692,8 @@ CREATE TABLE net_dep(
     tgt_hi             INTEGER,
     tgt_exact          INTEGER NOT NULL CHECK(tgt_exact IN (0,1)),
     map_exact          INTEGER CHECK(map_exact IN (0,1)),
-    call_site_id       INTEGER REFERENCES call_site(id));
+    call_site_id       INTEGER REFERENCES call_site(id),
+    const_value        TEXT);
 
 -- One reference that leaves the instance: an XMR, an interface member, a
 -- package item. The path is stored as written (normalised), AND -- because

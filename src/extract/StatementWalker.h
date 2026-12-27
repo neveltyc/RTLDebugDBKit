@@ -91,7 +91,7 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
     /// The subroutine whose body is being walked, so `return` knows what it
     /// writes. Null outside one.
     const SubroutineSymbol* curSub = nullptr;
-    std::function<int32_t(const SubroutineSymbol&, int64_t depth, bool bindable)>
+    std::function<int32_t(const SubroutineSymbol&, int64_t, bool, BranchId)>
         allocCallSite;
 
     StatementWalker(BranchTable& branches, EmitNode emit, EvalContext& eval) :
@@ -1123,7 +1123,7 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
         // with it. Restored on every exit path below.
         const int32_t savedCallSite = callSiteSlot ? *callSiteSlot : -1;
         if (callSiteSlot && allocCallSite)
-            *callSiteSlot = allocCallSite(**sub, subDepth + 1, bindable);
+            *callSiteSlot = allocCallSite(**sub, subDepth + 1, bindable, currentBranch());
         struct Restore {
             int32_t* slot;
             int32_t val;
@@ -1160,7 +1160,14 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
         const SubroutineSymbol* savedSub = curSub;
         const int32_t savedStmt = stmtSlot ? *stmtSlot : -1;
         curSub = *sub;
+        // A guard has no caller statement, but calls inside the callee's
+        // assignments do. Never inherit a stale statement from the caller.
+        const bool savedBindable = bindable;
+        bindable = true;
+        if (stmtSlot)
+            *stmtSlot = -1;
         (*sub)->getBody().visit(*this);
+        bindable = savedBindable;
         if (stmtSlot)
             *stmtSlot = savedStmt;
         curSub = savedSub;
@@ -1224,22 +1231,12 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
             collectSlots(*actualExpr, eval, 0, actualSlots, /*skipSelectors=*/writes);
             if (!writes)
                 dropCallOutputs(*actualExpr, actualSlots);
-            // A constant actual leaves no slot to pair, and the formal
-            // then had no driver at all -- while the same tie-off
-            // written as a port connection records one. The formal is
-            // tied off; say so.
-            //
-            // Constant, not merely nameless: `t($urandom())` also yields no
-            // slot, and it holds the formal at no value at all. Calling
-            // that a tie-off states the one thing `constant` means and the
-            // one thing it is not.
-            if (reads && actualExpr->eval(eval) &&
-                std::none_of(actualSlots.begin(), actualSlots.end(),
-                             [](const Slot& s) { return s.ref.sym != nullptr; })) {
+            // No net source does not imply a constant (e.g. $urandom()).
+            if (reads && actualSlots.empty()) {
                 emit(BindNode{formals[i], args[i], PairedSrc{{}, formalSlot.ref,
                                                             false, {}},
                               reads, writes, bindable,
-                              /*constantActual=*/true, expr.sourceRange});
+                              expr.sourceRange});
             }
             for (auto& as : actualSlots) {
                 if (!as.ref.sym)
@@ -1251,8 +1248,7 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
                                formalSlot.positional && as.positional,
                                as.ref};
                 emit(BindNode{formals[i], args[i], std::move(pair), reads,
-                              writes, bindable, /*constantActual=*/false,
-                              expr.sourceRange});
+                              writes, bindable, expr.sourceRange});
             }
         }
     }
@@ -1367,11 +1363,8 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
         visitDefault(stmt);
     }
 
-    /// One assignment-shaped emission with an explicit target, for the places
-    /// slang gives no AssignmentExpression to walk. The target is taken whole
-    /// and unpositioned -- an unplaced slot pairs every operand with all of it
-    /// and makes `narrowed` a no-op -- which is the honest answer for a
-    /// `return`: the expression that produced the value carries between bits.
+    /// Declarations have a positioned target. A return conservatively
+    /// associates each operand with the entire result variable.
     void emitAssignmentLike(const Ref& dst, const Expression& src,
                             SourceRange where) {
         std::vector<Slot> rhsSlots;
@@ -1384,7 +1377,10 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
         eval.reset();
         emitSystemWritesIn(src);
 
-        const Slot dstSlot = Slot::unpositioned(dst);
+        const auto width = bitWidthOf(*dst.sym);
+        const Slot dstSlot = !curSub && width
+                                 ? Slot::at(dst, BitRange(0, width - 1), true)
+                                 : Slot::unpositioned(dst);
         std::vector<PairedSrc> pairs;
         for (auto& srcSlot : rhsSlots) {
             std::optional<BitRange> span;
@@ -1392,9 +1388,10 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
                 continue;
             pairs.push_back(PairedSrc{narrowed(srcSlot, span),
                                       narrowed(dstSlot, span),
-                                      false, srcSlot.ref});
+                                      dstSlot.positional && srcSlot.positional, srcSlot.ref});
         }
-        emit(AssignmentNode{{TargetRecord{dst, std::move(pairs)}}, currentBranch(),
+        auto value = pairs.empty() ? constantBits(src, eval) : std::string{};
+        emit(AssignmentNode{{TargetRecord{dst, std::move(pairs), std::move(value)}}, currentBranch(),
                             where, seq++, /*blocking=*/true, dropped,
                             subDepth > 0, pendingDelay, constructOverride});
     }
@@ -1519,7 +1516,13 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
                                           dstSlot.positional && srcSlot.positional,
                                           srcSlot.ref});
             }
-            records.push_back(TargetRecord{dstSlot.ref, std::move(pairs)});
+            std::string value;
+            if (pairs.empty() && dstSlot.pos) {
+                const auto* origin = dstSlot.ref.origin;
+                const auto& type = origin ? *origin->type : dstSlot.ref.sym->getType();
+                value = constantBits(expr.right(), eval, dstSlot.pos, !type.isFourState());
+            }
+            records.push_back(TargetRecord{dstSlot.ref, std::move(pairs), std::move(value)});
         }
         // One node owning every target of the statement -- what the old
         // firstTarget flag reconstructed. No targets, no statement.

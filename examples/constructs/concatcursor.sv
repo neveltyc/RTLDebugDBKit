@@ -116,4 +116,7 @@ module concatcursor(input logic clk, input logic [31:0] d, input logic [7:0] e,
     logic [7:0] slice_src [0:3];
     logic [7:0] slice_dst [0:1];
     assign slice_dst = slice_src[1:2];
+
+    logic [7:0] reversed;
+    always_comb {<<{reversed}} = 8'h01;
 endmodule
