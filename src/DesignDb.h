@@ -26,7 +26,7 @@ namespace designdb {
 /// read it as though the layout held; no database is upgraded in place, so a
 /// bump means re-exporting the RTL. What each past bump changed is in
 /// doc/schema-history.md.
-inline constexpr int SchemaVersion = 22;
+inline constexpr int SchemaVersion = 23;
 
 /// Every id in these rows is assigned by the extractor, never by SQLite.
 /// The stamping pass computes cross-references between tables before any row
@@ -36,9 +36,9 @@ inline constexpr int SchemaVersion = 22;
 /// last_insert_rowid back per row. 0 in an id field spells "none" and is
 /// stored as NULL; real ids start at 1.
 ///
-/// `src_file`, `file` and `data_type` are the exceptions: they are interned
+/// `src_file`, `file`, `constant_repr` and `data_type` are interned
 /// through SQLite, so their insert order is their id order. `src_file` is the
-/// one whose insert order is CHOSEN rather than incidental -- the other two
+/// one whose insert order is CHOSEN rather than incidental -- the others
 /// follow the extraction walk, which is already fixed -- so main.cpp interns
 /// its rows in path order. slang returns the buffers in the order its source
 /// loader finished reading files, which is a thread pool's completion order,
@@ -109,6 +109,7 @@ struct PrimitiveRow {
 /// formals and locals included (they are dependency endpoints, so they must be
 /// rows -- a name with no row cannot be referenced by id).
 struct NetRow {
+    const char* symbolRole = "design";
     int64_t id = 0;
     int64_t instId = 0;
     int64_t scopeNodeId = 0;      // the instance or generate node declaring it;
@@ -158,6 +159,7 @@ struct TermMapRow {
 
 /// One segment of a terminal's outside connection, written in the parent.
 struct NetConnRow {
+    int64_t constantReprId = 0;
     int64_t id = 0;
     int64_t netId = 0;            // parent-side net; 0 when the kind has none
     int64_t termId = 0;
@@ -260,6 +262,10 @@ struct BranchRefRow {
 
 /// One subroutine-body expansion: a body walked once per call site.
 struct CallSiteRow {
+    int64_t fileId = 0;
+    uint32_t line = 0;
+    uint32_t column = 0;
+    int64_t enclosingBranchId = 0;
     int64_t id = 0;
     int64_t instId = 0;
     int64_t callerStmtId = 0;      // the statement making the call; 0 = NULL
@@ -317,6 +323,7 @@ struct ProcEventRow {
 /// resolved through a hierarchical reference carries the resolved net id
 /// and names the hier_ref row instead of an operand/target row.
 struct NetDepRow {
+    int64_t constantReprId = 0;
     int64_t id = 0;
     int64_t sourceNetId = 0;      // 0 = no nameable source (stored NULL): a
                                   // constant, an unresolved external reference,
@@ -414,6 +421,7 @@ public:
     ///
     /// Enum and packed-struct type text can be large and repeats per occurrence.
     int64_t internDataType(const std::string& text);
+    int64_t internConstant(const std::string& text);
     int64_t internFile(const std::string& path);
 
     void addModule(const ModuleRow& r);
@@ -466,6 +474,7 @@ private:
     sqlite3* db = nullptr;
     sqlite3_stmt* ins[InsCount] = {};
     std::unordered_map<std::string, int64_t> dataTypeIds;
+    std::unordered_map<std::string, int64_t> constantIds;
     std::unordered_map<std::string, int64_t> fileIds;
     bool inTransaction = false;
     int64_t pending = 0;

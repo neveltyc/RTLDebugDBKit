@@ -223,6 +223,7 @@ private:
             row.scopeNodeId = scopeNode[size_t(n.scope)];
             row.name = n.name;
             row.declarationKind = n.declKind;
+            row.symbolRole = word(n.role);
             row.dataTypeId = n.dataTypeId;
             row.width = n.width;
             row.isImplicit = n.isImplicit;
@@ -353,6 +354,10 @@ private:
                 stampId(base.callSite, cs.parentCallSite);
             row.subroutineName = cs.subName;
             row.depth = cs.depth;
+            row.fileId = cs.loc.fileId;
+            row.line = cs.loc.line;
+            row.column = cs.loc.column;
+            row.enclosingBranchId = stampId(base.branch, cs.enclosingBranch);
             writer.addCallSite(row);
         }
         stats.callSites += int64_t(t.callSites.size());
@@ -452,6 +457,7 @@ private:
             row.targetExact = d.tgtR.exact;
             row.mappingExact = d.mappingExact;
             row.callSiteId = stampId(base.callSite, d.callSite);
+            row.constantReprId = d.constantReprId;
             writer.addNetDep(row);
         }
         stats.deps += inlineIdx;
@@ -629,6 +635,7 @@ private:
             row.fileId = conn.loc.fileId;
             row.line = conn.loc.line;
             row.column = conn.loc.column;
+            row.constantReprId = conn.constantReprId;
             writer.addNetConn(row);
             stats.conns++;
         }
@@ -694,6 +701,7 @@ private:
             row.fileId = conn.loc.fileId;
             row.line = conn.loc.line;
             row.column = conn.loc.column;
+            row.constantReprId = conn.constantReprId;
             writer.addNetConn(row);
             stats.conns++;
         }
@@ -917,6 +925,7 @@ private:
             row.mappingExact = d.mappingExact;
             row.callSiteId =
                 stampId(job.base.callSite, d.callSite);
+            row.constantReprId = d.constantReprId;
             writer.addNetDep(row);
             stats.deps++;
         }

@@ -16,6 +16,30 @@ the folded model -- rows hung off a module rather than an instance -- whose
 tables (`edge`, `assignment`, `symbol`, `port`, `child`) v10 replaced with the
 instance-level object model the field reference documents.
 
+## v23
+
+* `net` and `v_net` append `symbol_role` for design declarations, block
+  locals and subroutine formals, locals and return variables.
+* `call_site` and `v_call_site` add `enclosing_branch_id` and source location.
+  Statement-less bindings use the call location in dependency views. Bindings in
+  conditions retain `net_dep.call_site_id` with NULL `stmt_id`, including
+  constant arguments with no statement target. Nested calls and calls in
+  net initializers retain their own caller context.
+* `net_dep` and `net_conn` append `constant_repr_id` referencing the shared
+  `constant_repr` table. `v_net_dep` and `v_net_conn` append `const_value`.
+  `net_conn.conn_kind` and `v_driver.driver_kind` distinguish `constant`
+  (including nonintegral values) from `unevaluated`. Replicated constants
+  and fully constant resized inputs use one segment. Mixed inputs retain
+  surviving segments and account for extension bits.
+* Constant drivers, branch verdicts and loop counts use the same checks for
+  retained function state and recursion. A known zero repeat count marks
+  its body unreachable. Automatic local initializers contribute free reads
+  to the caller, and extra index writes prevent loop enumeration.
+* Runtime selectors with potentially stateful calls keep only the safe
+  prefix as an inexact bound, including across ports and hierarchical reads.
+  Single-expression functions with static lifetime can retain precise indices
+  when the result is independent of prior calls.
+
 ## v22
 
 v22 surfaces the normalized precision on the composite views so a consumer of

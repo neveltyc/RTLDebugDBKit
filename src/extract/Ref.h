@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <set>
@@ -25,6 +26,7 @@
 #include "slang/ast/ASTVisitor.h"
 #include "slang/ast/EvalContext.h"
 #include "slang/ast/Expression.h"
+#include "slang/ast/SystemSubroutine.h"
 #include "slang/ast/ValuePath.h"
 #include "slang/ast/expressions/AssignmentExpressions.h"
 #include "slang/ast/expressions/CallExpression.h"
@@ -32,6 +34,8 @@
 #include "slang/ast/expressions/MiscExpressions.h"
 #include "slang/ast/expressions/OperatorExpressions.h"
 #include "slang/ast/expressions/SelectExpressions.h"
+#include "slang/ast/statements/LoopStatements.h"
+#include "slang/ast/statements/MiscStatements.h"
 #include "slang/ast/symbols/SubroutineSymbols.h"
 #include "slang/ast/symbols/ValueSymbol.h"
 #include "slang/ast/symbols/VariableSymbols.h"
@@ -106,15 +110,43 @@ inline uint64_t bitWidthOf(const ValueSymbol& sym) {
     return flattenedWidth(sym.getType());
 }
 
-/// Builds a Ref from one of slang's value paths; nullopt when the path has
-/// no root symbol to refer to.
-inline std::optional<Ref> refOf(const ValuePath& path) {
-    const ValueSymbol* sym = path.rootSymbol();
+inline bool hasUnsafeCall(const Expression& expr);
+
+// ValuePath can fold stateful calls in a fresh frame. Walk its static
+// prefix towards the root so the last unsafe selector cuts off all
+// selections depending on it, even when the full path is already dynamic.
+inline const Expression* safePrefix(const ValuePath& path) {
+    const Expression* prefix = path.lsp;
+    // An out-of-bounds result can make slang discard the prefix entirely.
+    auto it = path.lsp ? ValuePath::iterator(path.lsp) : path.begin();
+    for (; it != path.end(); ++it) {
+        if (it->kind == ExpressionKind::ElementSelect) {
+            const auto& sel = it->as<ElementSelectExpression>();
+            if (hasUnsafeCall(sel.selector()))
+                prefix = &sel.value();
+        }
+        else if (it->kind == ExpressionKind::RangeSelect) {
+            const auto& sel = it->as<RangeSelectExpression>();
+            // Only the base of an indexed part-select is evaluated at runtime.
+            if (sel.getSelectionKind() != RangeSelectionKind::Simple && hasUnsafeCall(sel.left()))
+                prefix = &sel.value();
+        }
+    }
+    return prefix;
+}
+
+inline std::optional<Ref> refOf(const ValuePath& original, EvalContext& ctx) {
+    const ValueSymbol* sym = original.rootSymbol();
     if (!sym)
         return std::nullopt;
+    const auto* prefix = safePrefix(original);
+    std::optional<ValuePath> shortened;
+    if (prefix != original.lsp)
+        shortened.emplace(*prefix, ctx);
+    const auto& path = shortened ? *shortened : original;
     Ref r;
     r.sym = sym;
-    r.origin = path.fullExpr;
+    r.origin = original.fullExpr;
     if (!path.lsp)
         return r;
     // The bounds must span what the reference names. slang computes them by
@@ -130,7 +162,7 @@ inline std::optional<Ref> refOf(const ValuePath& path) {
     const uint64_t spanned = path.lspBounds.second - path.lspBounds.first + 1;
     if (named && named != spanned)
         return r;
-    r.exact = path.isFullyStatic();
+    r.exact = path.lsp == original.fullExpr;
     r.cover = BitInterval::forBounds(path.lspBounds.first, path.lspBounds.second,
                                      bitWidthOf(*sym));
     return r;
@@ -146,7 +178,7 @@ inline void collectRefs(const Expression& expr, EvalContext& ctx, std::vector<Re
     ValuePath::visitPaths(
         expr, ctx,
         [&](const ValuePath& path) {
-            auto r = refOf(path);
+            auto r = refOf(path, ctx);
             if (!r)
                 return;
             if (isConstantSymbol(*r->sym)) {
@@ -200,6 +232,236 @@ constexpr size_t kLoopDescribeSteps = 65536;
 
 inline uint64_t exprWidthOf(const Expression& e) {
     return e.type ? flattenedWidth(*e.type) : 0;
+}
+
+// A static function may retain its result. A single unconditional full
+// write needs only its RHS checked for reads of the previous result.
+inline const Expression* singleResultExpr(const SubroutineSymbol& sub) {
+    if (!sub.returnValVar)
+        return nullptr;
+    for (auto* arg : sub.getArguments()) {
+        if (arg->direction != ArgumentDirection::In)
+            return nullptr;
+    }
+
+    const Statement* stmt = &sub.getBody();
+    for (;;) {
+        if (auto* list = stmt->as_if<StatementList>(); list && list->list.size() == 1)
+            stmt = list->list.front();
+        else if (auto* block = stmt->as_if<BlockStatement>();
+                 block && block->blockKind == StatementBlockKind::Sequential)
+            stmt = &block->body;
+        else
+            break;
+    }
+    if (auto* ret = stmt->as_if<ReturnStatement>())
+        return ret->expr;
+    auto* body = stmt->as_if<ExpressionStatement>();
+    if (!body)
+        return nullptr;
+    auto* assign = body->expr.as_if<AssignmentExpression>();
+    if (!assign || assign->isCompound() || assign->isNonBlocking() || assign->timingControl)
+        return nullptr;
+    auto* lhs = assign->left().as_if<NamedValueExpression>();
+    return lhs && &lhs->symbol == sub.returnValVar ? &assign->right() : nullptr;
+}
+
+// slang evaluates a function in a fresh frame. That can hide state
+// retained between runtime calls, including calls in local initializers.
+inline bool hasUnsafeCall(const Expression& expr) {
+    struct Calls : ASTVisitor<Calls, VisitFlags::AllGood> {
+        bool unsafe = false;
+        std::set<const SubroutineSymbol*> active, checked;
+        const VariableSymbol* staticResult = nullptr;
+
+        void handle(const NamedValueExpression& value) {
+            if (&value.symbol == staticResult)
+                unsafe = true;
+        }
+
+        void handle(const VariableDeclStatement& decl) {
+            if (decl.symbol.lifetime == VariableLifetime::Static)
+                unsafe = true;
+            else if (auto* init = decl.symbol.getInitializer())
+                init->visit(*this);
+        }
+
+        void handle(const BinaryExpression& expr) {
+            expr.left().visit(*this);
+            if (unsafe)
+                return;
+            if (OpInfo::isShortCircuit(expr.op)) {
+                const auto* lhs = expr.left().getConstant();
+                if (lhs && *lhs && (expr.op == BinaryOperator::LogicalOr
+                                       ? lhs->isTrue() : lhs->isFalse()))
+                    return;
+            }
+            expr.right().visit(*this);
+        }
+
+        void handle(const ConditionalExpression& cond) {
+            if (const auto* side = cond.knownSide()) {
+                // The predicate itself can be the unsafe call.
+                for (const auto& test : cond.conditions)
+                    test.expr->visit(*this);
+                side->visit(*this);
+            }
+            else
+                visitDefault(cond);
+        }
+
+        void handle(const CallExpression& call) {
+            if (unsafe)
+                return;
+            if (call.isSystemCall()) {
+                const auto& sys = *std::get<CallExpression::SystemCallInfo>(call.subroutine).subroutine;
+                call.visitExprsNoArgs(*this);
+                size_t i = 0;
+                for (auto* arg : call.arguments()) {
+                    if (!sys.isArgUnevaluated(i) || !arg->type->isFixedSize())
+                        arg->visit(*this);
+                    ++i;
+                }
+                return;
+            }
+            visitDefault(call);
+            if (unsafe)
+                return;
+
+            auto* sub = std::get<const SubroutineSymbol*>(call.subroutine);
+            if (checked.count(sub))
+                return;
+            if (!sub || !active.insert(sub).second) {
+                unsafe = true;
+                return;
+            }
+            if (sub->defaultLifetime == VariableLifetime::Automatic)
+                sub->getBody().visit(*this);
+            else if (auto* result = singleResultExpr(*sub)) {
+                const auto* saved = staticResult;
+                staticResult = sub->returnValVar;
+                result->visit(*this);
+                staticResult = saved;
+            }
+            else
+                unsafe = true;
+            active.erase(sub);
+            if (!unsafe)
+                checked.insert(sub);
+        }
+    } calls;
+    expr.visit(calls);
+    return calls.unsafe;
+}
+
+inline ConstantValue evaluateConstant(const Expression& expr, EvalContext& ctx) {
+    if (hasUnsafeCall(expr))
+        return {};
+    return expr.eval(ctx);
+}
+
+inline bool signExtends(const ConversionExpression& conv) {
+    return conv.conversionKind == ConversionKind::Propagated
+               ? conv.type->isSigned() : conv.operand().type->isSigned();
+}
+
+// Evaluate only the bits that reach this target. Other concatenation
+// members may be dynamic, including bits discarded by truncation.
+inline ConstantValue evaluateWindow(const Expression& expr, EvalContext& ctx,
+                                    BitRange window) {
+    if (expr.kind == ExpressionKind::Conversion) {
+        const auto& conv = expr.as<ConversionExpression>();
+        const auto& operand = conv.operand();
+        const auto iw = exprWidthOf(operand);
+        if (expr.type->isIntegral() && operand.type->isIntegral() && iw) {
+            if (window.lo >= iw && !signExtends(conv))
+                return SVInt(bitwidth_t(window.width()), 0, false);
+            auto v = evaluateWindow(operand, ctx, BitRange(std::min(window.lo, iw - 1),
+                                                           std::min(window.hi, iw - 1)));
+            if (v.isInteger() && window.width() > v.integer().getBitWidth())
+                v = v.integer().extend(bitwidth_t(window.width()), signExtends(conv));
+            if (v.isInteger() && !expr.type->isFourState())
+                v.integer().flattenUnknowns();
+            return v;
+        }
+    }
+    if (expr.kind == ExpressionKind::Replication && expr.type->isIntegral()) {
+        const auto& part = expr.as<ReplicationExpression>().concat();
+        const auto width = exprWidthOf(part);
+        if (width && window.lo / width == window.hi / width)
+            return evaluateWindow(part, ctx, BitRange(window.lo % width, window.hi % width));
+    }
+    if (expr.kind == ExpressionKind::Concatenation && expr.type->isIntegral()) {
+        MsbCursor cursor(0, exprWidthOf(expr));
+        std::vector<SVInt> pieces;
+        for (auto* op : elementOperands(expr)) {
+            if (!op || !exprWidthOf(*op))
+                continue;
+            auto part = cursor.advance(exprWidthOf(*op));
+            if (!part)
+                return {};
+            if (part->lo > window.hi)
+                continue;
+            const auto lo = std::max(window.lo, part->lo) - part->lo;
+            const auto hi = std::min(window.hi, part->hi) - part->lo;
+            auto v = evaluateWindow(*op, ctx, BitRange(lo, hi));
+            if (!v.isInteger())
+                return {};
+            pieces.push_back(std::move(v).integer());
+            if (part->lo <= window.lo)
+                return SVInt::concat(pieces);
+        }
+        return {};
+    }
+    auto v = evaluateConstant(expr, ctx);
+    if (!v.isInteger() || window.hi >= v.integer().getBitWidth())
+        return {};
+    if (window.width() == v.integer().getBitWidth())
+        return v;
+    return v.integer().slice(int32_t(window.hi), int32_t(window.lo));
+}
+
+inline std::string constantText(const Expression& expr, EvalContext& ctx,
+                                 std::optional<BitRange> window = std::nullopt,
+                                 bool twoState = false) {
+    auto value = window && expr.type->isIntegral()
+                     ? evaluateWindow(expr, ctx, *window)
+                     : evaluateConstant(expr, ctx);
+    if (!value)
+        return {};
+    if (!value.isInteger())
+        return "nonintegral";
+
+    auto& bits = value.integer();
+    if (twoState)
+        bits.flattenUnknowns();
+    const auto width = bits.getBitWidth();
+    auto text = std::to_string(width);
+    // Store uniform fills once; views expand them only on value reads.
+    if (bits.hasUnknown()) {
+        if (bits.countXs() == width)
+            return text + "'x";
+        if (bits.countZs() == width)
+            return text + "'z";
+    }
+    else {
+        if (!bits.getActiveBits())
+            return text + "'b0";
+        if (bits.countOnes() == width)
+            return text + "'1";
+    }
+    // Binary output via SVInt::toString shifts the whole value per digit.
+    int32_t i = int32_t(bits.getBitWidth()) - 1;
+    while (i > 0 && bits[i].toChar() == '0')
+        --i;
+    // A leading X or Z would otherwise extend through the omitted zeroes.
+    if (uint32_t(i + 1) < bits.getBitWidth() && bits[i].isUnknown())
+        ++i;
+    text += "'b";
+    text.reserve(text.size() + size_t(i + 1));
+    for (; i >= 0; --i)
+        text.push_back(bits[i].toChar());
+    return text;
 }
 
 /// Whether the expression *is* a reference to storage rather than a
@@ -263,6 +525,33 @@ inline const HierarchicalValueExpression* hierarchicalRoot(const Expression* e) 
     }
 }
 
+inline const Expression& lowOperand(const ConversionExpression& conv, uint64_t width) {
+    const auto& op = conv.operand();
+    if (op.kind == ExpressionKind::Replication) {
+        const auto& part = op.as<ReplicationExpression>().concat();
+        if (width <= exprWidthOf(part))
+            return part;
+    }
+    return op;
+}
+
+// Clip inside the conversion before merging into a surrounding concatenation.
+// Otherwise discarded high bits can spill into the next sibling's window.
+inline void clipSlots(std::vector<Slot>& slots, size_t first, uint64_t limit) {
+    slots.erase(std::remove_if(slots.begin() + first, slots.end(), [&](Slot& s) {
+        if (!s.pos || s.pos->hi < limit)
+            return false;
+        if (s.pos->lo >= limit)
+            return true;
+        s.pos->hi = limit - 1;
+        if (s.positional) {
+            const auto offset = s.ref.cover.isRange() ? s.ref.cover.lo() : 0;
+            s.ref.cover = BitInterval::range(offset, offset + s.pos->width() - 1);
+        }
+        return false;
+    }), slots.end());
+}
+
 /// Every reference in `expr`, tagged with the bits of the assignment it
 /// occupies. Concatenations and simple assignment patterns are positioned
 /// element by element, MSB first; conversions are transparent when width-
@@ -318,11 +607,12 @@ inline void collectSlots(const Expression& expr, EvalContext& ctx, uint64_t base
     if (expr.kind == ExpressionKind::Conversion) {
         auto& conv = expr.as<ConversionExpression>();
         const uint64_t iw = exprWidthOf(conv.operand());
-        // A streaming operand types as void, so the width test cannot admit
-        // it -- descend anyway; the branch above owns its claims.
         if (conv.operand().kind == ExpressionKind::Streaming ||
             (width && iw >= width)) {
-            collectSlots(conv.operand(), ctx, base, out, skipSelectors);
+            const auto first = out.size();
+            collectSlots(lowOperand(conv, width), ctx, base, out, skipSelectors);
+            if (iw > width)
+                clipSlots(out, first, base + width);
             return;
         }
     }
@@ -376,9 +666,20 @@ inline Ref narrowed(const Slot& s, const std::optional<BitRange>& span) {
     return r;
 }
 
+// slang's VariableDeclStatement does not visit its initializer. Only
+// automatic locals evaluate it on each call.
+template<typename Visitor>
+inline void visitLocalInitializer(const VariableDeclStatement& decl, Visitor& visitor) {
+    if (decl.symbol.lifetime == VariableLifetime::Automatic) {
+        if (auto* init = decl.symbol.getInitializer())
+            init->visit(visitor);
+    }
+}
+
 struct StatementRefCollector : ASTVisitor<StatementRefCollector, VisitFlags::AllGood> {
     std::vector<Ref>& out;
     explicit StatementRefCollector(std::vector<Ref>& out) : out(out) {}
+    void handle(const VariableDeclStatement& decl) { visitLocalInitializer(decl, *this); }
     void handle(const NamedValueExpression& e) { addRef(e); }
     void handle(const HierarchicalValueExpression& e) { addRef(e); }
     /// An assignment's target is written, not read. Visiting it as an
@@ -478,14 +779,16 @@ inline void collectCallReadsInto(const Expression& expr,
     struct CallFinder : ASTVisitor<CallFinder, VisitFlags::AllGood> {
         std::set<const SubroutineSymbol*>& active;
         std::vector<Ref>& out;
+        std::set<const SubroutineSymbol*> visited;
         CallFinder(std::set<const SubroutineSymbol*>& active, std::vector<Ref>& out) :
             active(active), out(out) {}
+        void handle(const VariableDeclStatement& decl) { visitLocalInitializer(decl, *this); }
         void handle(const CallExpression& call) {
             visitDefault(call);
             auto sub = std::get_if<const SubroutineSymbol*>(&call.subroutine);
             if (!sub || !*sub)
                 return;
-            if (!active.insert(*sub).second)
+            if (active.count(*sub) || !visited.insert(*sub).second)
                 return;
             std::vector<Ref> inner;
             collectStatementRefs((*sub)->getBody(), inner);
@@ -493,7 +796,9 @@ inline void collectCallReadsInto(const Expression& expr,
                 if (!declaredInside(*r.sym, **sub))
                     out.push_back(r);
             }
-            active.erase(*sub);
+            // A shared helper's free reads apply once to this expression.
+            // Visiting each body once also bounds cycles and branching DAGs.
+            (*sub)->getBody().visit(*this);
         }
     };
     CallFinder finder(active, out);
@@ -508,6 +813,7 @@ struct ReadCollector : public ASTVisitor<ReadCollector, VisitFlags::AllGood> {
                            std::set<const SubroutineSymbol*>& active) :
         out(out), active(active) {}
 
+    void handle(const VariableDeclStatement& decl) { visitLocalInitializer(decl, *this); }
     void handle(const NamedValueExpression& e) {
         if (!isConstantSymbol(e.symbol))
             out.push_back(&e.symbol);

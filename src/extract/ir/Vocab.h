@@ -23,6 +23,18 @@
 
 namespace designdb::detail {
 
+enum class SymbolRole : uint8_t { Design, BlockLocal, Formal, Local, Return };
+inline const char* word(SymbolRole role) {
+    switch (role) {
+        case SymbolRole::Design:     return "design";
+        case SymbolRole::BlockLocal: return "block_local";
+        case SymbolRole::Formal:     return "subroutine_formal";
+        case SymbolRole::Local:      return "subroutine_local";
+        case SymbolRole::Return:     return "subroutine_return";
+    }
+    SLANG_UNREACHABLE;
+}
+
 enum class DepKind : uint8_t { Data, Control, Primitive, Procedure, Alias };
 inline const char* word(DepKind k) {
     switch (k) {
@@ -245,13 +257,14 @@ inline const char* word(PrimKind k) {
 }
 
 enum class ConnKind : uint8_t {
-    Signal, Constant, Unconnected, ExpressionOperand, Interface,
+    Signal, Constant, Unevaluated, Unconnected, ExpressionOperand, Interface,
     ExternalReference
 };
 inline const char* word(ConnKind k) {
     switch (k) {
         case ConnKind::Signal:            return "signal";
         case ConnKind::Constant:          return "constant";
+        case ConnKind::Unevaluated:       return "unevaluated";
         case ConnKind::Unconnected:       return "unconnected";
         case ConnKind::ExpressionOperand: return "expression_operand";
         case ConnKind::Interface:         return "interface";

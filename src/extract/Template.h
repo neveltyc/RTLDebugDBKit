@@ -20,6 +20,7 @@
 #include <utility>
 #include <vector>
 
+#include "extract/ir/Bits.h"
 #include "extract/ir/Vocab.h"
 
 namespace designdb::detail {
@@ -76,6 +77,7 @@ struct TplScope {          // a generate level below the instance; 0 = the body
 };
 
 struct TplNet {
+    SymbolRole role = SymbolRole::Design;
     int32_t scope = 0;
     std::string name;
     std::string declKind;
@@ -134,6 +136,8 @@ struct TplStmt {
 /// expansion (a call-string for nested calls); ids are template-relative and
 /// stamped per occurrence like everything else.
 struct TplCallSite {
+    TplLoc loc;
+    int32_t enclosingBranch = -1;
     int32_t callerStmt = -1;
     int32_t parentCallSite = -1;
     std::string subName;
@@ -244,6 +248,7 @@ struct TplEnd {
 /// row with an outward end is deferred until the final pass, when the
 /// occurrence's references have resolved. `deferred()` is that split.
 struct TplDep {
+    int64_t constantReprId = 0;
     TplEnd src, tgt;
     /// True when the dependency has no source BY DESIGN -- a system task
     /// writing across the boundary. Without it, "no source reference" and
@@ -309,6 +314,7 @@ struct TplHierRef {
 };
 
 struct TplConn {
+    int64_t constantReprId = 0;
     ConnKind kind = ConnKind::Signal;
     int32_t parentNet = -1;  // index into the PARENT template's nets
     int32_t childTerm = -1;  // index into the child template's terms

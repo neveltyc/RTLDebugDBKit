@@ -91,7 +91,7 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
     /// The subroutine whose body is being walked, so `return` knows what it
     /// writes. Null outside one.
     const SubroutineSymbol* curSub = nullptr;
-    std::function<int32_t(const SubroutineSymbol&, int64_t depth, bool bindable)>
+    std::function<int32_t(const SubroutineSymbol&, int64_t, bool, BranchId, SourceLocation)>
         allocCallSite;
 
     StatementWalker(BranchTable& branches, EmitNode emit, EvalContext& eval) :
@@ -457,6 +457,7 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
     void collectGating(const Expression& expr, std::vector<Ref>& out) {
         const size_t mark = out.size();
         collectRefs(expr, eval, out);
+        collectCallReads(expr, out);
         dropLoopVars(out, mark);
         dropCallOutputs(expr, out, mark);
         emitSystemWritesIn(expr);
@@ -579,7 +580,7 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
                 allKnownTrue = false;
                 continue;
             }
-            ConstantValue cv = cond.expr->eval(eval);
+            ConstantValue cv = evaluateConstant(*cond.expr, eval);
             if (!cv || cv.hasUnknown()) {
                 allKnownTrue = false;
                 continue;
@@ -627,7 +628,7 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
     /// The normalisation is inst_param's: the elaborated value in full
     /// precision, not the spelling the source used.
     std::optional<std::string> labelValue(const Expression& label) {
-        ConstantValue cv = label.eval(eval);
+        ConstantValue cv = evaluateConstant(label, eval);
         if (!cv)
             return std::nullopt;
         return cv.toString(SVInt::MAX_BITS, /*exactUnknowns=*/true);
@@ -643,7 +644,12 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
         point.caseKind = caseKindOf(stmt.condition);
         point.check = checkOf(stmt.check);
         point.where = stmt.sourceRange;
-        const auto [knownBranch, isKnown] = stmt.getKnownBranch(eval);
+        bool runtimeCall = hasUnsafeCall(stmt.expr);
+        for (const auto& item : stmt.items)
+            for (const auto* label : item.expressions)
+                runtimeCall |= hasUnsafeCall(*label);
+        const auto [knownBranch, isKnown] = runtimeCall
+            ? decltype(stmt.getKnownBranch(eval)){} : stmt.getKnownBranch(eval);
 
         // Selector and labels first, under the ENCLOSING level: both are
         // evaluated on reaching the case, whichever arm then runs, so a call
@@ -693,29 +699,6 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
         }
     }
 
-    /// The object an lvalue ultimately writes, through any number of
-    /// selects and member accesses.
-    static const ValueSymbol* rootValueSymbol(const Expression& expr) {
-        const Expression* e = &expr;
-        for (;;) {
-            switch (e->kind) {
-                case ExpressionKind::ElementSelect:
-                    e = &e->as<ElementSelectExpression>().value();
-                    continue;
-                case ExpressionKind::RangeSelect:
-                    e = &e->as<RangeSelectExpression>().value();
-                    continue;
-                case ExpressionKind::MemberAccess:
-                    e = &e->as<MemberAccessExpression>().value();
-                    continue;
-                case ExpressionKind::NamedValue:
-                case ExpressionKind::HierarchicalValue:
-                    return &e->as<ValueExpressionBase>().symbol;
-                default:
-                    return nullptr;
-            }
-        }
-    }
 
     /// One index a `for` header steps, with the expression that starts it
     /// where the header gives one. Both spellings count: `for (int i = 0;
@@ -733,10 +716,18 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
     struct AssignedFinder : ASTVisitor<AssignedFinder, VisitFlags::AllGood> {
         std::vector<const ValueSymbol*>& out;
         std::set<const ValueSymbol*> seen;
-        explicit AssignedFinder(std::vector<const ValueSymbol*>& out) : out(out) {}
+        std::set<const SubroutineSymbol*> visited;
+        EvalContext& eval;
+        bool followCalls;
+        AssignedFinder(std::vector<const ValueSymbol*>& out, EvalContext& eval, bool followCalls) :
+            out(out), eval(eval), followCalls(followCalls) {}
+        void handle(const VariableDeclStatement& decl) { visitLocalInitializer(decl, *this); }
         void note(const Expression& lvalue) {
-            if (auto* v = rootValueSymbol(lvalue); v && seen.insert(v).second)
-                out.push_back(v);
+            // A concatenation can write several roots. Selector indices are reads.
+            ValuePath::visitPaths(lvalue, eval, [&](const ValuePath& path) {
+                if (auto* v = path.rootSymbol(); v && seen.insert(v).second)
+                    out.push_back(v);
+            }, /*skipSelectors=*/true);
         }
         void handle(const AssignmentExpression& e) {
             note(e.left());
@@ -763,6 +754,10 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
             auto sub = std::get_if<const SubroutineSymbol*>(&call.subroutine);
             if (!sub || !*sub)
                 return;
+            // A callee may write a module-level index without taking it
+            // as an argument. Its own locals are never step candidates.
+            if (followCalls && visited.insert(*sub).second)
+                (*sub)->getBody().visit(*this);
             auto args = call.arguments();
             auto formals = (*sub)->getArguments();
             for (size_t i = 0; i < std::min(args.size(), formals.size()); i++) {
@@ -795,7 +790,7 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
     void registerLoopIndices(const ForLoopStatement& stmt,
                              std::vector<LoopIndex>& mine) {
         std::vector<const ValueSymbol*> stepped;
-        AssignedFinder f(stepped);
+        AssignedFinder f(stepped, eval, /*followCalls=*/false);
         for (auto* step : stmt.steps) {
             if (step)
                 step->visit(f);
@@ -803,18 +798,31 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
         if (stepped.empty())
             return;
         auto startOf = [&](const ValueSymbol* var) -> const Expression* {
+            const Expression* start = nullptr;
             for (auto* v : stmt.loopVars) {
+                auto* init = v->getInitializer();
                 if (v == var)
-                    return v->getInitializer();
+                    start = init;
+                else if (init && assignsIndex(*init, var))
+                    return nullptr;
             }
             for (auto* init : stmt.initializers) {
-                if (!init || init->kind != ExpressionKind::Assignment)
+                if (!init)
                     continue;
-                auto& a = init->as<AssignmentExpression>();
-                if (!a.isCompound() && rootValueSymbol(a.left()) == var)
-                    return &a.right();
+                if (init->kind == ExpressionKind::Assignment) {
+                    auto& a = init->as<AssignmentExpression>();
+                    if (!a.isCompound() && a.left().kind == ExpressionKind::NamedValue &&
+                        &a.left().as<ValueExpressionBase>().symbol == var) {
+                        if (start)
+                            return nullptr;
+                        start = &a.right();
+                        continue;
+                    }
+                }
+                if (assignsIndex(*init, var))
+                    return nullptr;
             }
-            return nullptr;
+            return start;
         };
         for (auto* var : stepped) {
             if (loopVars.insert(var).second)
@@ -822,13 +830,11 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
         }
     }
 
-    /// Whether the body moves `var` -- by assignment, by increment, or by
-    /// passing it to a formal that writes. The iteration space is a claim
-    /// about the values the index takes, and a body that moves it makes the
-    /// claim false; a false window is worse than none.
-    static bool bodyAssigns(const Statement& body, const ValueSymbol* var) {
+    /// Extra writes invalidate the progression inferred from the header.
+    template<typename NodeT>
+    bool assignsIndex(const NodeT& body, const ValueSymbol* var) {
         std::vector<const ValueSymbol*> moved;
-        AssignedFinder f(moved);
+        AssignedFinder f(moved, eval, /*followCalls=*/true);
         body.visit(f);
         return std::find(moved.begin(), moved.end(), var) != moved.end();
     }
@@ -855,13 +861,20 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
             return;
         const ValueSymbol* var = indices.front().var;
         f.iterVar = var;
-        if (bodyAssigns(stmt.body, var))
+        if (assignsIndex(stmt.body, var))
             return;
         // No start in the header, no space: taking the type's default would
         // claim an index begins at 0 when a preceding statement set it.
         if (!indices.front().init)
             return;
-        ConstantValue start = indices.front().init->eval(eval);
+        // Check the header once, before creating the local or enumerating steps.
+        if (hasUnsafeCall(*stmt.stopExpr))
+            return;
+        for (auto* step : stmt.steps) {
+            if (hasUnsafeCall(*step))
+                return;
+        }
+        ConstantValue start = evaluateConstant(*indices.front().init, eval);
         if (!start)
             return;
         ConstantValue* local = eval.createLocal(var, std::move(start));
@@ -1046,10 +1059,13 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
         // No index of its own, and the count is still the iteration space:
         // `repeat (4) q <= q + 1;` runs its body four times, which is the
         // one thing a reader of that single row needs and could not get.
-        if (ConstantValue n = stmt.count.eval(eval);
+        if (ConstantValue n = evaluateConstant(stmt.count, eval);
             n && n.isInteger() && !n.hasUnknown()) {
-            if (auto v = n.integer().as<int64_t>(); v && *v >= 0)
+            if (auto v = n.integer().as<int64_t>(); v && *v >= 0) {
                 f.iterCount = *v;
+                if (*v == 0)
+                    f.staticTaken = 0;
+            }
         }
         Level level(*this, std::move(f));
         currentBranch();
@@ -1123,7 +1139,8 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
         // with it. Restored on every exit path below.
         const int32_t savedCallSite = callSiteSlot ? *callSiteSlot : -1;
         if (callSiteSlot && allocCallSite)
-            *callSiteSlot = allocCallSite(**sub, subDepth + 1, bindable);
+            *callSiteSlot = allocCallSite(**sub, subDepth + 1, bindable, currentBranch(),
+                                          expr.sourceRange.start());
         struct Restore {
             int32_t* slot;
             int32_t val;
@@ -1160,7 +1177,14 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
         const SubroutineSymbol* savedSub = curSub;
         const int32_t savedStmt = stmtSlot ? *stmtSlot : -1;
         curSub = *sub;
+        // A guard has no caller statement, but calls inside the callee's
+        // assignments do. Never inherit a stale statement from the caller.
+        const bool savedBindable = bindable;
+        bindable = true;
+        if (stmtSlot)
+            *stmtSlot = -1;
         (*sub)->getBody().visit(*this);
+        bindable = savedBindable;
         if (stmtSlot)
             *stmtSlot = savedStmt;
         curSub = savedSub;
@@ -1222,25 +1246,11 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
             // even where the actual fills the formal exactly.
             std::vector<Slot> actualSlots;
             collectSlots(*actualExpr, eval, 0, actualSlots, /*skipSelectors=*/writes);
-            if (!writes)
+            if (!writes) {
                 dropCallOutputs(*actualExpr, actualSlots);
-            // A constant actual leaves no slot to pair, and the formal
-            // then had no driver at all -- while the same tie-off
-            // written as a port connection records one. The formal is
-            // tied off; say so.
-            //
-            // Constant, not merely nameless: `t($urandom())` also yields no
-            // slot, and it holds the formal at no value at all. Calling
-            // that a tie-off states the one thing `constant` means and the
-            // one thing it is not.
-            if (reads && actualExpr->eval(eval) &&
-                std::none_of(actualSlots.begin(), actualSlots.end(),
-                             [](const Slot& s) { return s.ref.sym != nullptr; })) {
-                emit(BindNode{formals[i], args[i], PairedSrc{{}, formalSlot.ref,
-                                                            false, {}},
-                              reads, writes, bindable,
-                              /*constantActual=*/true, expr.sourceRange});
+                collectAuxSlots(*actualExpr, 0, actualSlots, /*selectors=*/false);
             }
+            bool bound = false;
             for (auto& as : actualSlots) {
                 if (!as.ref.sym)
                     continue;
@@ -1250,10 +1260,14 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
                 PairedSrc pair{narrowed(as, span), narrowed(formalSlot, span),
                                formalSlot.positional && as.positional,
                                as.ref};
+                bound = true;
                 emit(BindNode{formals[i], args[i], std::move(pair), reads,
-                              writes, bindable, /*constantActual=*/false,
-                              expr.sourceRange});
+                              writes, bindable, expr.sourceRange});
             }
+            // Truncation can discard every named source in the actual.
+            if (reads && !bound)
+                emit(BindNode{formals[i], actualExpr, PairedSrc{{}, formalSlot.ref, false, {}},
+                              reads, writes, bindable, expr.sourceRange});
         }
     }
 
@@ -1367,11 +1381,8 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
         visitDefault(stmt);
     }
 
-    /// One assignment-shaped emission with an explicit target, for the places
-    /// slang gives no AssignmentExpression to walk. The target is taken whole
-    /// and unpositioned -- an unplaced slot pairs every operand with all of it
-    /// and makes `narrowed` a no-op -- which is the honest answer for a
-    /// `return`: the expression that produced the value carries between bits.
+    /// Net initializers have a positioned target. A return conservatively
+    /// associates each operand with the entire result variable.
     void emitAssignmentLike(const Ref& dst, const Expression& src,
                             SourceRange where) {
         std::vector<Slot> rhsSlots;
@@ -1384,7 +1395,10 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
         eval.reset();
         emitSystemWritesIn(src);
 
-        const Slot dstSlot = Slot::unpositioned(dst);
+        const auto width = bitWidthOf(*dst.sym);
+        const Slot dstSlot = !curSub && width
+                                 ? Slot::at(dst, BitRange(0, width - 1), true)
+                                 : Slot::unpositioned(dst);
         std::vector<PairedSrc> pairs;
         for (auto& srcSlot : rhsSlots) {
             std::optional<BitRange> span;
@@ -1392,9 +1406,10 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
                 continue;
             pairs.push_back(PairedSrc{narrowed(srcSlot, span),
                                       narrowed(dstSlot, span),
-                                      false, srcSlot.ref});
+                                      dstSlot.positional && srcSlot.positional, srcSlot.ref});
         }
-        emit(AssignmentNode{{TargetRecord{dst, std::move(pairs)}}, currentBranch(),
+        auto value = pairs.empty() ? constantText(src, eval, dstSlot.pos) : std::string{};
+        emit(AssignmentNode{{TargetRecord{dst, std::move(pairs), std::move(value)}}, currentBranch(),
                             where, seq++, /*blocking=*/true, dropped,
                             subDepth > 0, pendingDelay, constructOverride});
     }
@@ -1519,7 +1534,14 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
                                           dstSlot.positional && srcSlot.positional,
                                           srcSlot.ref});
             }
-            records.push_back(TargetRecord{dstSlot.ref, std::move(pairs)});
+            std::string value;
+            if (pairs.empty() && (dstSlot.pos || !expr.left().type->isIntegral()) &&
+                expr.left().kind != ExpressionKind::Streaming) {
+                const auto* origin = dstSlot.ref.origin;
+                const auto& type = origin ? *origin->type : dstSlot.ref.sym->getType();
+                value = constantText(expr.right(), eval, dstSlot.pos, !type.isFourState());
+            }
+            records.push_back(TargetRecord{dstSlot.ref, std::move(pairs), std::move(value)});
         }
         // One node owning every target of the statement -- what the old
         // firstTarget flag reconstructed. No targets, no statement.
@@ -1598,7 +1620,10 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
         if (expr.kind == ExpressionKind::Conversion) {
             auto& conv = expr.as<ConversionExpression>();
             if (width && exprWidthOf(conv.operand()) >= width) {
-                collectAuxSlots(conv.operand(), base, out, selectors);
+                const auto first = out.size();
+                collectAuxSlots(lowOperand(conv, width), base, out, selectors);
+                if (exprWidthOf(conv.operand()) > width)
+                    clipSlots(out, first, base + width);
                 return;
             }
         }

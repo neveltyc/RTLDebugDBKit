@@ -245,6 +245,7 @@ private:
     /// One net a connection expression attaches, with its window in the
     /// formal -- the boundary twin of Slot.
     struct ConnRef {
+        std::string constValue;
         Ref ref;
         bool expression = false;
         uint64_t winLo = 0, winHi = 0;
@@ -355,7 +356,7 @@ private:
     void buildTermMaps(Build& b, const InstanceBodySymbol& body);
 
     // One procedure: its row, its sensitivity, and its statements.
-    void buildProcedure(Build& b, const AnalyzedProcedure& proc);
+    void buildProcedure(Build& b, const Symbol& sym, const AnalyzedProcedure* proc);
 
     /// The lvalue a release/deassign lets go of: a real stmt_target row
     /// -- or a hier_ref with access='write' for a name outside this
@@ -400,10 +401,6 @@ private:
     void fileBinding(Build& b, const BindNode& n, const TplLoc& at,
                      EvalContext& evalCtx);
 
-    /// `wire w = a & b;` -- the LRM's continuous assignment spelled as a
-    /// declaration, through the same slot machinery as `assign`.
-    void buildNetInitialisers(Build& b, const InstanceBodySymbol& body);
-
     /// `alias a = b;` binds nets into one object.
     ///
     /// It is not an assignment and has no direction: neither side drives
@@ -430,7 +427,7 @@ private:
 
     static void collectConnRefs(const Expression& expr, EvalContext& ctx,
                                 std::vector<ConnRef>& out, uint64_t base = 0,
-                                bool degraded = false);
+                                bool degraded = false, bool twoState = false);
 
     /// The children of one body and their connection templates. Children are
     /// recorded in traversal order -- the stamping invariant -- with their

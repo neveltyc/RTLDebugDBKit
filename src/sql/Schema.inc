@@ -101,6 +101,9 @@ CREATE TABLE file(
 -- per occurrence.
 CREATE TABLE data_type(id INTEGER PRIMARY KEY, text TEXT UNIQUE);
 
+-- One representation per bit pattern, or category for nonintegral constants.
+CREATE TABLE constant_repr(id INTEGER PRIMARY KEY, text TEXT NOT NULL);
+
 -- A source definition: what was written, not what it elaborated into. The
 -- parameter values a body elaborated with are per-occurrence facts and live
 -- on `inst.param_signature`. (name, file_id, line) is the
@@ -218,7 +221,8 @@ CREATE TABLE net(
     is_implicit      INTEGER NOT NULL CHECK(is_implicit IN (0,1)),
     file_id          INTEGER REFERENCES file(id),
     line             INTEGER,
-    col              INTEGER);
+    col              INTEGER,
+    symbol_role      TEXT NOT NULL);
 
 -- One terminal: a port on an instance's boundary. The root instance's
 -- terminals are the design's top-level ports; a child's are the pins its
@@ -263,11 +267,11 @@ CREATE TABLE term_map(
     UNIQUE(term_id, ordinal));
 
 -- The OUTSIDE of a terminal: what the parent connected to it, one row per
--- atomic segment -- each concatenation element and each replication copy is
--- its own row with its own window of the formal, so `.q({2{r}})` is two
--- rows whose windows tile q. conn_kind decides which columns apply:
+-- atomic segment. A replicated signal has a window per copy, while a
+-- replicated constant is a single value. conn_kind decides which columns apply:
 --
 --   signal              outer_net_id names a net of the PARENT instance.
+--   unevaluated         no net source and no proven constant.
 --   constant            a tie-off; no net, but the window is kept so the
 --                       formal's bits tile rather than leaving a gap that
 --                       reads as an exporter bug.
@@ -304,6 +308,7 @@ CREATE TABLE net_conn(
     file_id            INTEGER REFERENCES file(id),
     line               INTEGER,
     col                INTEGER,
+    constant_repr_id   INTEGER REFERENCES constant_repr(id),
     UNIQUE(term_id, ordinal));
 
 -- One directed, traversable crossing between nets on opposite sides of a
@@ -354,7 +359,11 @@ CREATE TABLE call_site(
     caller_stmt_id       INTEGER REFERENCES stmt(id),
     parent_call_site_id  INTEGER REFERENCES call_site(id),
     subroutine_name      TEXT NOT NULL,
-    depth                INTEGER NOT NULL);
+    depth                INTEGER NOT NULL,
+    enclosing_branch_id  INTEGER REFERENCES branch(id),
+    file_id              INTEGER REFERENCES file(id),
+    line                 INTEGER,
+    col                  INTEGER);
 
 -- One level of the gating context a statement sits under: an `if` arm, a
 -- case point, one case arm, a loop body. `parent_branch_id` chains them
@@ -388,7 +397,7 @@ CREATE TABLE call_site(
 --                 the iter_* columns are the iteration space -- see below.
 --
 -- static_taken is the compile-time verdict: 1 this arm runs, 0 it cannot,
--- NULL the condition is not a constant. `localparam bit EN = 0; if (EN) …`
+-- NULL when the outcome is unknown. `localparam bit EN = 0; if (EN) …`
 -- keeps its statement and its dependency rows -- the statement is in the
 -- elaborated design, and a source view shows it where a pruned database
 -- would not -- and says here that nothing reaches them. A consumer filtering
@@ -624,10 +633,9 @@ CREATE TABLE proc_event(
 --   data       an assignment moves it: stmt_id, and per end either the
 --              local reference (assign_operand_id / stmt_target_id) or
 --              the hierarchical one (src_hier_ref_id / tgt_hier_ref_id).
---              src_net_id NULL with no source reference of either kind is
---              a constant driver (`q <= 8'h0`) -- the row still names the
---              statement, which is what a driver query reports; every
---              src_* column is NULL with it. src_net_id NULL WITH
+--              constant_repr_id records a proven constant on a source-less
+--              row. A guard's argument binding names just the call site,
+--              with no statement or target reference. src_net_id NULL WITH
 --              src_hier_ref_id is an external driver: the reference did
 --              not resolve to a net row, the source range survives, and
 --              v_driver reports 'external'.
@@ -689,7 +697,8 @@ CREATE TABLE net_dep(
     tgt_hi             INTEGER,
     tgt_exact          INTEGER NOT NULL CHECK(tgt_exact IN (0,1)),
     map_exact          INTEGER CHECK(map_exact IN (0,1)),
-    call_site_id       INTEGER REFERENCES call_site(id));
+    call_site_id       INTEGER REFERENCES call_site(id),
+    constant_repr_id   INTEGER REFERENCES constant_repr(id));
 
 -- One reference that leaves the instance: an XMR, an interface member, a
 -- package item. The path is stored as written (normalised), AND -- because

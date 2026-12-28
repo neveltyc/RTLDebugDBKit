@@ -7,6 +7,35 @@ carries its own integer, `db_info.schema_version`, which moves independently.
 
 ## [Unreleased]
 
+## [0.3.2] — 2026-12-28
+
+### Changed
+
+* The exporter writes schema v23. Re-export RTL and use a reader that
+  supports v23. See [schema history](doc/schema-history.md#v23) for the
+  column and value-domain changes.
+* `net.symbol_role` distinguishes design objects, block locals, subroutine
+  arguments, locals and return variables. `call_site.enclosing_branch_id`
+  identifies the active branch even for calls inside conditions.
+* `v_net_dep.const_value` and `v_net_conn.const_value` expose sized binary
+  values. Repeated values share storage across assignments and ports.
+  Nonintegral constants retain their classification with a NULL bit string.
+  Expressions without a recorded source or proven value report `unevaluated`.
+
+### Fixed
+
+* Preserve call-site IDs on argument bindings in conditions and track
+  nested calls and calls in net declaration initializers.
+* Preserve caller locations and nested function reads in conditions and arguments.
+* Evaluate stateless automatic functions in configuration tests and constant
+  drivers. Keep loop counts unknown when calls can retain state, and mark
+  zero-count repeat bodies unreachable.
+* Keep drivers and loads visible on all possible bits when a runtime index
+  calls a function that can retain state. Preserve known outer selections
+  and exact indices from simple, stateless Verilog functions.
+* Correct selected port mappings, alias slices, call output writes,
+  generate scope ownership and unpacked package variable widths.
+
 ## [0.3.1] — 2026-09-29
 
 ### Changed

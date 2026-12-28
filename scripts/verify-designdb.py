@@ -45,6 +45,11 @@ MODES = {
     "concatcursor": "concatcursor",
     "patterncase": "patterncase",
     "callsite": "callsite_top",
+    "binding": "binding_top",
+    "constant": "constant_top",
+    "folding": "folding",
+    "selectors": "selectors",
+    "indexfn": "indexfn",
     "package": "package_top",
     "xmr": "xmr_top",
     "external": "tb_top",
@@ -66,8 +71,11 @@ DOMAINS = (
     ("prim", "prim_kind", ("gate", "switch", "udp"), False),
     ("term", "term_kind", ("signal", "interface"), False),
     ("term", "direction", ("input", "output", "inout", "ref"), True),
+    ("net", "symbol_role",
+     ("design", "block_local", "subroutine_formal", "subroutine_local",
+      "subroutine_return"), False),
     ("net_conn", "conn_kind",
-     ("signal", "constant", "unconnected", "expression_operand", "interface",
+     ("signal", "constant", "unevaluated", "unconnected", "expression_operand", "interface",
       "external_reference"), False),
     ("conn_arc", "map_kind", ("exact", "inexact"), False),
     ("proc", "proc_kind",
@@ -104,7 +112,7 @@ VIEW_DOMAINS = (
     ("v_driver", "driver_kind",
      ("data", "control", "primitive", "procedure", "connection",
       "connection_expression", "constant", "terminal", "system_task", "alias",
-      "external", "trigger")),
+      "external", "trigger", "unevaluated")),
     ("v_driver", "map_kind", ("exact", "inexact")),
     ("v_load", "load_kind",
      ("dataflow", "connection", "sensitivity", "wait", "statement", "condition",
@@ -188,7 +196,7 @@ except sqlite3.Error as e:
     sys.exit(f"error: cannot read {db_path}: {e}")
 mode = sys.argv[2] if len(sys.argv) == 3 else None
 
-SCHEMA_VERSION = "22"
+SCHEMA_VERSION = "23"
 
 # Failures are collected rather than raised, so one run reports every broken
 # contract instead of the first one. Only a precondition the rest of the file
@@ -459,7 +467,7 @@ check(one("""
 # was never given, leaving the row at the expansion site's file and line,
 # column nothing.
 for tbl in ("module", "inst", "prim", "net", "term", "proc", "stmt",
-            "net_conn", "proc_event", "hier_ref"):
+            "net_conn", "proc_event", "hier_ref", "call_site"):
     check(one(f"""SELECT count(*) FROM "{tbl}"
                   WHERE file_id IS NOT NULL AND (line < 1 OR col < 1)""") == 0,
           f"{tbl} positions are 1-based where a file is named")
@@ -797,12 +805,41 @@ check(one("""
     JOIN stmt s ON s.id = d.stmt_id
     WHERE s.inst_id != cs.inst_id""") == 0,
       "a dependency's call site is in its statement's instance")
-# A dependency that names a call site was made walking a subroutine body, so
-# it names the statement it came from -- there is no call site without one.
 check(one("""
-    SELECT count(*) FROM net_dep
-    WHERE call_site_id IS NOT NULL AND stmt_id IS NULL""") == 0,
-      "a dependency in a call carries its statement")
+    SELECT count(*) FROM call_site c JOIN branch b ON b.id=c.enclosing_branch_id
+    WHERE b.inst_id != c.inst_id""") == 0,
+      "the enclosing branch belongs to the caller's instance")
+check(one("""
+    SELECT count(*) FROM net_dep d LEFT JOIN call_site c ON c.id=d.call_site_id
+    WHERE d.stmt_id IS NULL AND d.dep_kind != 'primitive'
+      AND (c.id IS NULL OR c.caller_stmt_id IS NOT NULL
+           OR d.dep_kind NOT IN ('procedure','data'))""") == 0,
+      "a statement-less binding names its call in a control expression")
+check(one("""
+    SELECT count(*) FROM net_dep d JOIN net n ON n.id=d.tgt_net_id
+    JOIN call_site c ON c.id=d.call_site_id
+    WHERE d.stmt_id IS NULL AND d.dep_kind='data'
+      AND (n.symbol_role!='subroutine_formal' OR n.inst_id!=c.inst_id
+           OR d.src_net_id IS NOT NULL OR d.src_hier_ref_id IS NOT NULL
+           OR d.stmt_target_id IS NOT NULL OR d.tgt_hier_ref_id IS NOT NULL)""") == 0,
+      "a statement-less data binding drives the site's local formal")
+check(one("""
+    SELECT count(*) FROM net_conn
+    WHERE (conn_kind='constant') != (constant_repr_id IS NOT NULL)""") == 0,
+      "only proven constant connections reference constants")
+for (literal,) in con.execute("SELECT text FROM constant_repr"):
+    if literal == "nonintegral":
+        continue
+    match = re.fullmatch(r"([1-9][0-9]*)'(?:[1xz]|b([01xz]+))", literal)
+    if not match or len(match[2] or "") > int(match[1]):
+        check(False, "invalid constant representation", literal[:80])
+        break
+check(one("""
+    SELECT count(*) FROM net_dep d LEFT JOIN stmt s ON s.id=d.stmt_id
+    WHERE d.constant_repr_id IS NOT NULL AND (d.dep_kind!='data'
+        OR d.src_net_id IS NOT NULL OR d.src_hier_ref_id IS NOT NULL
+        OR (s.stmt_kind IN ('trigger','system_task') AND d.call_site_id IS s.call_site_id))""") == 0,
+      "a constant dependency has no other source")
 # The parent chain is a proper call string: a nested call sits one level
 # deeper than its parent and in the same instance, and an outermost call is
 # depth 1. Depth strictly decreasing toward the parent makes it acyclic.
@@ -818,8 +855,9 @@ check(one("""
 # The caller statement, when named, is a real statement of that instance.
 check(one("""
     SELECT count(*) FROM call_site cs JOIN stmt s ON s.id = cs.caller_stmt_id
-    WHERE s.inst_id != cs.inst_id""") == 0,
-      "the caller statement belongs to the call site's instance")
+    WHERE s.inst_id != cs.inst_id OR cs.enclosing_branch_id IS NOT s.branch_id
+       OR cs.parent_call_site_id IS NOT s.call_site_id""") == 0,
+      "the caller statement and call site agree on instance, branch and parent")
 # One direction only: a continuous assignment is never inside a procedure,
 # but a procedure-less blocking/nonblocking row is legal -- a function body
 # reached from an `assign` keeps its own `=`, and executes in no procedure.
@@ -857,12 +895,12 @@ check(one("""
 check(one("""
     SELECT count(*) FROM net_dep d
     WHERE CASE d.dep_kind
-        WHEN 'data' THEN d.stmt_id IS NULL
-             OR d.expr_ref_id IS NOT NULL OR d.prim_id IS NOT NULL
-             OR (d.stmt_target_id IS NULL) = (d.tgt_hier_ref_id IS NULL)
+        WHEN 'data' THEN d.expr_ref_id IS NOT NULL OR d.prim_id IS NOT NULL
+             OR (d.stmt_id IS NOT NULL AND
+                 (d.stmt_target_id IS NULL) = (d.tgt_hier_ref_id IS NULL))
              -- A NULL source net beside an operand row is a contradiction;
              -- beside a source reference it is an 'external' driver, and
-             -- beside neither it is a constant. All three are legal shapes.
+             -- beside neither the value may be constant or unevaluated.
              OR (d.src_net_id IS NULL AND d.assign_operand_id IS NOT NULL)
              OR (d.src_net_id IS NOT NULL AND
                  (d.assign_operand_id IS NULL) = (d.src_hier_ref_id IS NULL))
@@ -1093,6 +1131,7 @@ check(one("""
              (c.outer_net_id IS NULL) = (c.outer_hier_ref_id IS NULL)
              OR (c.outer_net_id IS NOT NULL AND c.map_exact != 0)
         WHEN 'constant' THEN c.outer_net_id IS NOT NULL OR c.map_exact IS NOT NULL
+        WHEN 'unevaluated' THEN c.outer_net_id IS NOT NULL OR c.map_exact IS NOT NULL
         WHEN 'unconnected' THEN c.outer_net_id IS NOT NULL OR c.map_exact IS NOT NULL
         WHEN 'interface' THEN c.outer_net_id IS NOT NULL
         WHEN 'external_reference' THEN c.outer_net_id IS NOT NULL
@@ -1196,7 +1235,7 @@ VIEW_COLUMNS = {
         "net_id", "inst_id", "module_id", "module_name",
         "param_signature", "scope_node_id", "net_name", "decl_kind",
         "data_type", "width", "is_implicit", "file_path", "src_path",
-        "src_line", "src_col"],
+        "src_line", "src_col", "symbol_role"],
     "v_term": [
         "term_id", "inst_id", "module_id", "module_name",
         "term_name", "term_kind", "direction", "data_type", "width",
@@ -1213,7 +1252,7 @@ VIEW_COLUMNS = {
         "conn_kind", "ordinal", "outer_lo", "outer_hi", "outer_exact",
         "term_lo", "term_hi", "term_exact", "map_exact",
         "outer_intf_inst_id", "outer_hier_ref_id", "file_path", "src_path",
-        "src_line", "src_col"],
+        "src_line", "src_col", "const_value"],
     "v_net_dep": [
         "dep_id", "src_net_id", "src_inst_id", "src_name",
         "src_lo", "src_hi", "src_exact", "tgt_net_id",
@@ -1222,7 +1261,7 @@ VIEW_COLUMNS = {
         "stmt_target_id", "expr_ref_id", "branch_id", "prim_id",
         "src_hier_ref_id", "tgt_hier_ref_id",
         "dep_kind", "map_exact", "call_site_id", "file_path", "src_path",
-        "src_line", "src_col"],
+        "src_line", "src_col", "const_value"],
     "v_trace_edge": [
         "edge_id", "edge_source", "src_net_id", "dst_net_id",
         "src_lo", "src_hi", "dst_lo", "dst_hi", "map_kind", "edge_kind",
@@ -1277,7 +1316,8 @@ VIEW_COLUMNS = {
         "labels", "file_path", "src_path", "src_line", "src_col"],
     "v_call_site": [
         "call_site_id", "inst_id", "module_id", "module_name",
-        "caller_stmt_id", "parent_call_site_id", "subroutine_name", "depth"],
+        "caller_stmt_id", "parent_call_site_id", "subroutine_name", "depth",
+        "enclosing_branch_id", "file_path", "src_path", "src_line", "src_col"],
     "v_hier_ref": [
         "hier_ref_id", "inst_id", "module_id", "module_name", "stmt_id",
         "branch_id", "ref_path", "access", "resolved_inst_id",
@@ -1429,7 +1469,7 @@ SEG = """
     JOIN term t      ON t.id = c.term_id
     JOIN term_map mp ON mp.term_id = c.term_id
     LEFT JOIN hier_ref hr ON hr.id = c.outer_hier_ref_id
-    WHERE c.conn_kind IN ('signal','expression_operand','constant',
+    WHERE c.conn_kind IN ('signal','expression_operand','constant','unevaluated',
                           'external_reference')
       AND (c.conn_kind != 'external_reference' OR hr.resolved_net_id IS NOT NULL)
       AND (c.conn_kind != 'expression_operand'
@@ -1471,7 +1511,7 @@ EXPECTED_CONN_OVERLAPS = """
         JOIN term t ON t.id = c.term_id
         JOIN term_map mp ON mp.term_id = c.term_id
         LEFT JOIN hier_ref hr ON hr.id = c.outer_hier_ref_id
-        WHERE c.conn_kind IN ('signal','expression_operand','constant',
+        WHERE c.conn_kind IN ('signal','expression_operand','constant','unevaluated',
                               'external_reference')
           AND (c.conn_kind != 'external_reference'
                OR hr.resolved_net_id IS NOT NULL)
@@ -1823,6 +1863,13 @@ for col, tbl in (("term_map_id", "term_map"), ("conn_id", "net_conn"),
           AND NOT EXISTS (SELECT 1 FROM "{tbl}" b WHERE b.id = a.{col})""") == 0,
           f"v_net_attachment.{col} resolves in {tbl}")
 
+check(one("""
+    SELECT count(*) FROM v_driver v
+    LEFT JOIN net_dep d ON d.id=v.dep_id
+    LEFT JOIN net_conn c ON c.id=v.conn_id
+    WHERE (v.driver_kind='constant') !=
+          (COALESCE(d.constant_repr_id,c.constant_repr_id) IS NOT NULL)
+    """) == 0, "constant drivers agree with their dependency or connection")
 # Which kinds may name no driver net, in two directions because they are two
 # different statements. `constant`, `terminal`, `system_task` and `external`
 # name no net BY DEFINITION -- there is no object on the far end. `primitive`
@@ -1834,13 +1881,13 @@ for col, tbl in (("term_map_id", "term_map"), ("conn_id", "net_conn"),
 check(one("""
     SELECT count(*) FROM v_driver
     WHERE driver_net_id IS NOT NULL
-      AND driver_kind IN ('constant','terminal','system_task','external',
+      AND driver_kind IN ('constant','unevaluated','terminal','system_task','external',
                           'trigger')""") == 0,
       "constant/terminal/system_task/external/trigger never name a driver net")
 check(one("""
     SELECT count(*) FROM v_driver
     WHERE driver_net_id IS NULL
-      AND driver_kind NOT IN ('constant','terminal','system_task','external',
+      AND driver_kind NOT IN ('constant','unevaluated','terminal','system_task','external',
                               'primitive','procedure','trigger')""") == 0,
       "only kinds that can lack a driver net do")
 # An external driver is real but nameless HERE: no net row, so no name --
@@ -1945,7 +1992,7 @@ check(one("""
       "and every other v_hier_ref column is its base row's, unswapped")
 check(one("""
     SELECT count(*) FROM v_driver
-    WHERE driver_kind IN ('constant', 'terminal', 'system_task')
+    WHERE driver_kind IN ('constant','unevaluated', 'terminal', 'system_task')
       AND (driver_name IS NOT NULL OR driver_ref IS NOT NULL
        OR driver_lo IS NOT NULL OR driver_hi IS NOT NULL
        OR driver_exact IS NOT NULL OR map_exact IS NOT NULL)""") == 0,
@@ -1978,7 +2025,7 @@ check(one("""
 check(one("""
     SELECT count(*) FROM v_driver
     WHERE driver_kind NOT IN ('data','control','primitive','procedure',
-                              'connection','connection_expression','constant',
+                              'connection','connection_expression','constant','unevaluated',
                               'terminal','system_task','alias',
                               'external','trigger')""") == 0,
       "driver_kind stays in its vocabulary")
@@ -3525,6 +3572,10 @@ if mode == "concatcursor":
         SELECT count(*) FROM v_net_dep
         WHERE src_name='a' AND tgt_name='sm0' AND tgt_exact=0""") == 1,
           "a streamed write reaches its target as an upper bound")
+    check(one("""
+        SELECT count(*) FROM v_driver WHERE signal_name='reversed'
+          AND driver_kind='unevaluated'""") == 1,
+          "a streaming target does not inherit the unpermuted literal")
     # A named pattern positions per member exactly as the simple one does.
     check(one("""
         SELECT count(*) FROM v_net_dep
@@ -4125,6 +4176,249 @@ if mode == "external":
         WHERE signal_name IN ('o','nib') AND driver_kind='constant'""") == 0,
           "and no external source is misreported as a constant")
 
+if mode == "indexfn":
+    drivers = con.execute("""
+        SELECT signal_lo, signal_hi, driver_lo, driver_hi, map_kind
+        FROM v_driver WHERE signal_name='out' AND driver_name='in'
+        ORDER BY signal_lo""").fetchall()
+    check(drivers == [(4*r+c, 4*r+c, 4*c+r, 4*c+r, "exact")
+                      for r in range(4) for c in range(4)],
+          "every generated transpose bit maps to its own source", str(drivers))
+    check(one("""
+        SELECT count(*) FROM v_driver WHERE signal_name='out'
+          AND (signal_lo IS NULL OR 5 BETWEEN signal_lo AND signal_hi)""") == 1,
+          "out[5] has one possible driver")
+    check(one("""
+        SELECT count(*) FROM v_driver WHERE signal_name='d' AND driver_name='in'
+          AND driver_lo=6 AND driver_hi=6 AND map_kind='exact'""") == 1,
+          "a package function selects bit 6 across the port")
+    check(one("""
+        SELECT count(*) FROM v_driver WHERE signal_name='crossed' AND driver_ref='u.m'
+          AND driver_lo=5 AND driver_hi=5 AND map_kind='exact'""") == 1,
+          "a nested index function retains a hierarchical bit selection")
+    check(one("""
+        SELECT count(DISTINCT signal_name) FROM v_driver WHERE driver_name='in'
+          AND signal_name IN ('feedback','chained','conditional','retained',
+                              'old_read','slice_only','update')
+          AND driver_lo IS NULL AND driver_hi IS NULL AND map_kind='inexact'""") == 7,
+          "previous results, conditional writes and retained locals remain dynamic")
+
+if mode == "selectors":
+    reads = con.execute("""
+        SELECT tgt_name,src_lo,src_hi,src_exact,map_exact FROM v_net_dep
+        WHERE src_name IN ('bank','mem','rec','v','data','items') AND tgt_name!='written'
+        ORDER BY tgt_name,src_exact""").fetchall()
+    expected = {
+        "upper": (4, 7), "variable_idx": (4, 7), "field_bit": (2, 5),
+        "from_mem": (0, 3), "oob": (4, 7),
+    }
+    dynamic = ["rd", "part", "down", "nonstatic", "nested", "mixed",
+               "via_call", "pass.bit_in", "xmr", "member", "predicate", "active_and"]
+    want = [(name, lo, hi, 0, 0) for name, (lo, hi) in expected.items()]
+    want.extend((name, None, None, 0, 0) for name in dynamic)
+    want.extend([("mixed", 3, 3, 1, 0), ("safe_fn", 2, 2, 1, 1),
+                 ("type_query", 1, 1, 1, 1), ("skipped", 2, 2, 1, 1),
+                 ("skipped_or", 1, 1, 1, 1), ("skipped_and", 0, 0, 1, 1),
+                 ("fixed_range", 1, 2, 1, 1), ("fixed_width", 1, 2, 1, 1),
+                 ("safe_param", 2, 2, 1, 1), ("lanes[0].selected", 0, 0, 1, 1),
+                 ("lanes[1].selected", 1, 1, 1, 1)])
+    check(reads == sorted(want, key=lambda r: (r[0], r[3])),
+          "each read retains only the safe prefix of its own selection", str(reads))
+    check(one("""
+        SELECT count(*) FROM v_driver WHERE signal_name='y4' AND driver_name='a'
+          AND signal_exact=0 AND map_kind='inexact'
+          AND (signal_lo IS NULL OR 1 BETWEEN signal_lo AND signal_hi)""") == 1,
+          "a stateful LHS index keeps the driver visible at bit 1")
+    check(one("""
+        SELECT count(*) FROM v_load WHERE signal_name='v' AND load_name='rd'
+          AND signal_exact=0 AND map_kind='inexact'
+          AND (signal_lo IS NULL OR 1 BETWEEN signal_lo AND signal_hi)""") == 1,
+          "a stateful RHS index keeps the load visible at bit 1")
+    check(one("""
+        SELECT count(*) FROM v_trace_edge e JOIN net n ON n.id=e.dst_net_id
+        WHERE n.name IN ('y4','written') AND e.dst_lo IS NULL AND e.dst_hi IS NULL
+          AND e.map_kind='inexact' AND e.edge_kind='data'""") == 2,
+          "bit and indexed part writes have no false pruning window")
+    check(one("""
+        SELECT count(*) FROM v_trace_edge e JOIN net n ON n.id=e.dst_net_id
+        WHERE n.name IN ('d','xmr') AND e.src_lo IS NULL AND e.src_hi IS NULL
+          AND e.map_kind='inexact'""") == 2,
+          "port and cross-instance reads use the same bounds")
+    check(one("""
+        SELECT count(*) FROM v_driver WHERE signal_name='member'
+          AND driver_ref='source.items[flip()].field' AND driver_exact=0
+          AND driver_lo IS NULL AND driver_hi IS NULL""") == 1,
+          "a hierarchical spelling cannot invent a fixed element")
+
+if mode == "folding":
+    verdicts = con.execute("""
+        SELECT static_taken FROM v_branch WHERE branch_kind='if'
+        AND call_site_id IS NULL ORDER BY src_line""").fetchall()
+    check(verdicts == [(1,), (0,), (1,), (1,), (None,), (None,)],
+          "package, nested and parameter guards fold, static lifetimes stay unknown",
+          str(verdicts))
+    arms = con.execute("""
+        SELECT static_taken, labels FROM v_branch
+        WHERE branch_kind IN ('case_item','case_default') ORDER BY src_line""").fetchall()
+    check(arms == [(1, "2"), (0, None)] * 2 + [(None, None)] * 2,
+          "safe case selectors and labels fold, stateful labels do not", str(arms))
+    loops = con.execute("""
+        SELECT iter_name, iter_first, iter_step, iter_count, static_taken
+        FROM v_branch WHERE branch_kind='loop' ORDER BY src_line""").fetchall()
+    unknown = (None, None, None, None, None)
+    check(loops == [(name, None, None, None, None) for name in ("i","j","k")] +
+          [unknown, ("l", 0, 1, 2, None), (None, None, None, 2, None),
+           (None, None, None, 0, 0), (None, None, None, 0, 0), unknown,
+           ("idx", None, None, None, None), ("idx", None, None, None, None),
+           ("idx", 0, 1, 2, None), ("idx", None, None, None, None),
+           ("idx", None, None, None, None), ("u", None, None, None, None),
+           ("w", None, None, None, None),
+           ("k2", None, None, None, None)],
+          "stateful headers cannot establish an iteration count or dead body", str(loops))
+    check(one("""
+        SELECT count(*) FROM v_net_dep WHERE tgt_name IN ('folded','assigned')
+        AND const_value=?""", "8'b100") == 2 and
+          one("SELECT const_value FROM v_net_conn WHERE term_name='d'") == "8'b100",
+          "automatic function values agree across assignments, net initializers and pins")
+    check(one("""
+        SELECT count(*) FROM v_driver WHERE signal_name IN ('guarded','cycle')
+        AND driver_kind='unevaluated'""") == 2,
+          "initializer calls with static state and recursive calls stay unevaluated")
+    check(one("""
+        SELECT count(DISTINCT signal_name) FROM v_driver
+        WHERE signal_name IN ('dynamic_value','from_variable')
+        AND driver_name='a' AND driver_kind='data'""") == 2,
+          "automatic functions retain runtime input dependencies")
+
+if mode == "constant":
+    pins = con.execute("""
+        SELECT n.name, c.conn_kind, c.term_lo, c.term_hi, c.const_value
+        FROM v_net_conn c JOIN tree_node n ON n.id=c.term_inst_id""").fetchall()
+    expected = {
+        "extend": "16'b10010", "truncate": "8'b10010", "cut": "8'b10010",
+        "repeat_value": "16'b110011", "ones": "257'b" + "1"*257,
+        "zero_fill": "65536'b0", "same_fill": "65536'b" + "1"*65536,
+        "fill": "65536'b" + "1"*65536, "x_fill": "65536'b" + "x"*65536,
+        "z_fill": "65536'b" + "z"*65536, "pattern": "65536'b" + "10xz01zx"*8192,
+        "array_pin": None, "real_pin": None,
+    }
+    for name, bits in expected.items():
+        check([row[1:] for row in pins if row[0]==name] ==
+              [("constant", None, None, bits)], f"{name} preserves the converted constant")
+    check(sorted(row[1:] for row in pins if row[0]=='mixed') ==
+          [("constant", 0, 3, "4'b10"), ("constant", 8, 15, "8'b0"),
+           ("signal", 4, 7, None)],
+          "widening a mixed concatenation preserves low bits and zero extension")
+    check(sorted(row[1:] for row in pins if row[0]=='sign_pad') ==
+          [("constant", 4, 15, "12'b" + "1"*12), ("signal", 0, 3, None)],
+          "sign extension follows the high bit of the signed operand")
+    check(one("""
+        SELECT count(*) FROM v_net_conn c JOIN tree_node n ON n.id=c.term_inst_id
+        WHERE n.name='partial' AND c.outer_net_name='a' AND c.outer_lo=1 AND c.outer_hi=2
+          AND c.term_lo=6 AND c.term_hi=7""") == 1,
+          "a partially truncated port narrows both windows")
+    check(dict(con.execute("""
+        SELECT tgt_name,const_value FROM v_net_dep
+        WHERE tgt_name IN ('low','low_rep','packed_low')""")) ==
+          {"low": "4'b1111", "low_rep": "4'b1111", "packed_low": "8'b11001011"},
+          "truncation clips both direct and free reads before sibling pairing")
+    check(one("""
+        SELECT count(*) FROM branch WHERE branch_kind IN ('case_item','case_default')
+          AND static_taken IS NULL""") == 2, "stateful calls cannot settle case arms")
+    check(one("""
+        SELECT count(*) FROM v_net_dep WHERE dep_kind='control'
+          AND src_name='a' AND tgt_name='y'""") == 1,
+          "a guard carries its nested function's free read")
+    check(one("""
+        SELECT count(*) FROM v_driver
+        WHERE signal_name IN ('r','s','mem','state') AND driver_kind='constant'""") == 4,
+          "nonintegral constants are distinct from runtime expressions")
+    check(one("""
+        SELECT count(*) FROM v_driver WHERE signal_name='toggled'
+          AND driver_kind='unevaluated'""") == 1,
+          "a stateful function has no proven constant result")
+    check(one("""
+        SELECT count(*) FROM v_driver WHERE signal_name IN ('bridged','pass.v')
+          AND driver_name='a' AND map_kind='inexact'""") == 3,
+          "nested calls carry free reads through bindings without claiming a bit map")
+    check(one("""
+        SELECT count(*) FROM v_net_dep WHERE tgt_name='pass.v' AND const_value=?""",
+              "4'b1100") == 1, "a truncated argument discards the upper signal")
+    check(dict(con.execute("""
+        SELECT tgt_name, const_value FROM v_net_dep WHERE tgt_name IN ('x','middle','wide')
+        """)) == {"x": "8'b10010", "middle": "6'b10xz11", "wide": expected["fill"]},
+          "target windows span multiple members and retain four-state bits")
+    check(one("""
+        SELECT count(*) FROM net_dep d JOIN net n ON n.id=d.tgt_net_id
+        JOIN net_conn c USING(constant_repr_id)
+        WHERE n.name='wide'""") == 2, "assignments and pins share the same wide value")
+    check(one("""
+        SELECT count(DISTINCT src_col) FROM v_call_site
+        WHERE subroutine_name='pass' AND src_line=63""") == 2,
+          "same-line calls preserve their distinct columns")
+    for view in ("v_net_dep", "v_trace_edge", "v_driver"):
+        check(one(f"""
+            SELECT count(*) FROM {view} v JOIN v_call_site c USING(call_site_id)
+            WHERE c.subroutine_name='pass' AND v.stmt_id IS NULL
+              AND v.file_path=c.file_path AND v.src_line=64 AND v.src_col=13""") == 1,
+              f"{view} attributes a statement-less binding to its call site")
+    check(one("""
+        SELECT count(*) FROM v_load l JOIN v_call_site c USING(call_site_id)
+        WHERE l.signal_name='a' AND l.load_name='pass.v' AND l.stmt_id IS NULL
+          AND l.file_path=c.file_path AND l.src_line=65 AND l.src_col=13""") == 1,
+          "the load side of a guard binding uses the same call location")
+
+if mode == "binding":
+    roles = set(con.execute("""
+        SELECT net_name, symbol_role FROM v_net
+        WHERE net_name IN ('r','gen.local_wire','outer.u','inner.tmp','inner.inner')"""))
+    check(roles == {("r", "design"), ("r", "block_local"),
+                    ("gen.local_wire", "design"), ("outer.u", "subroutine_formal"),
+                    ("inner.tmp", "subroutine_local"), ("inner.inner", "subroutine_return")},
+          "declaration roles survive shadowing and generate scopes", str(roles))
+    check(one("""
+        SELECT count(*) FROM v_net_dep d JOIN v_call_site c USING(call_site_id)
+        JOIN branch b ON b.id=c.enclosing_branch_id
+        WHERE d.src_name='r' AND d.tgt_name='outer.u' AND b.static_taken=0
+          AND d.stmt_id IS NULL AND d.branch_id IS NULL""") == 1,
+          "the guard binding inherits the dead outer arm")
+    check(one("""
+        SELECT count(*) FROM v_net_dep d JOIN v_call_site c USING(call_site_id)
+        WHERE d.tgt_name='outer.u' AND d.const_value=? AND d.stmt_id IS NULL
+          AND c.enclosing_branch_id IS NULL""", "1'b1") == 1,
+          "a top-level condition binds a constant without a statement")
+    check(one("""
+        SELECT count(*) FROM call_site c JOIN stmt s ON s.id=c.caller_stmt_id
+        JOIN call_site p ON p.id=c.parent_call_site_id
+        WHERE c.subroutine_name='inner' AND s.call_site_id=p.id
+          AND c.enclosing_branch_id IS p.enclosing_branch_id""") == 2,
+          "nested calls bind to the assignment in each outer expansion")
+    check(one("""
+        SELECT count(*) FROM call_site c JOIN v_stmt_target t ON t.stmt_id=c.caller_stmt_id
+        WHERE t.net_name='gen.local_wire' AND c.subroutine_name='inner'""") == 1,
+          "a net declaration initializer owns its function call")
+    values = dict(con.execute("""
+        SELECT tgt_name, const_value FROM v_net_dep WHERE const_value IS NOT NULL"""))
+    check(values == {"hi": "4'b1010", "lo": "4'b101", "j": "4'b1100",
+                     "two": "4'b0", "four": "4'bzzzz", "inner.v": "1'b0",
+                     "init_bits": "8'b0xz10000", "q": "1'b0", "outer.u": "1'b1"},
+          "constant bits belong to the individual target", str(values))
+    pins = dict(con.execute("""
+        SELECT n.name, c.const_value FROM v_net_conn c JOIN tree_node n ON n.id=c.term_inst_id
+        WHERE c.conn_kind='constant'"""))
+    check(pins == {"sign_ext": "8'b11111111", "truncation": "8'b101101",
+                   "four_state": "8'bx01z10zz", "mixed": "4'b1100",
+                   "two_concat": "4'b0", "two_repeat": "8'b0", "two_mixed": "4'b0"},
+          "port values reflect conversions and preserve X/Z", str(pins))
+    check(one("""
+        SELECT count(*) FROM v_net_conn c JOIN tree_node n ON n.id=c.term_inst_id
+        WHERE n.name LIKE 'two_%' AND c.const_value=?""", "4'b0") == 3,
+          "two-state coercion reaches each concatenated or replicated constant")
+    check(sorted(row[0] for row in con.execute("""
+        SELECT signal_name FROM v_driver WHERE driver_kind='unevaluated'"""))
+          == ["d", "indexed_bits", "inner.v", "inner.v", "now_bits", "random_bits"],
+          "runtime and loop expressions remain drivers without claiming a tie-off")
+
 if mode == "callsite":
     # A constant actual ties the formal off, the same fact `.p(8'h5A)`
     # records on a pin. Without it the formal came back with the two
@@ -4159,11 +4453,6 @@ if mode == "callsite":
           and all(r[1] == "if" and r[2] == "then" for r in levels),
           "each expansion sits in the level of its own call site",
           f"got {levels}")
-    # A call in a control expression (`pick(c)` in the condition) has no
-    # owning statement: its call_site names no caller statement, and its
-    # argument binding carries no call_site_id (the universal invariant
-    # "a dependency in a call carries its statement" holds because such a
-    # dependency is tagged only when it has a statement).
     check(one("""SELECT count(*) FROM v_call_site
                  WHERE subroutine_name='pick' AND caller_stmt_id IS NULL
                    AND depth=1""") == 1,
@@ -4173,8 +4462,8 @@ if mode == "callsite":
         JOIN net f ON f.id = d.tgt_net_id
         WHERE f.name LIKE 'pick.%'
           AND d.stmt_id IS NULL
-          AND d.call_site_id IS NOT NULL""") == 0,
-          "and its statement-less binding carries no call_site_id")
+          AND d.call_site_id IS NOT NULL""") == 1,
+          "the guard binding retains its call site")
     # The BODY is a different matter, and is tagged: `pick` is called in a
     # control expression, so the binding has no statement to hang on -- but the
     # `return` inside it does, and every row a body walk produces names the
@@ -4350,7 +4639,7 @@ if mode == "package":
           "and its body's statements name one call site each",
           f"got {sorted(sites)}")
     check(one("""
-        SELECT count(DISTINCT src_line) FROM v_stmt s
+        SELECT count(DISTINCT s.src_line) FROM v_stmt s
         JOIN v_call_site cs ON cs.call_site_id = s.call_site_id
         WHERE cs.subroutine_name='arm'""") == 1,
           "over one written statement, which is what the tag is for")

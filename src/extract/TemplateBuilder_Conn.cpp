@@ -13,10 +13,12 @@ namespace designdb::detail {
 
 void TemplateBuilder::collectConnRefs(const Expression& expr, EvalContext& ctx,
                                       std::vector<ConnRef>& out, uint64_t base,
-                                      bool degraded) {
+                                      bool degraded, bool twoState) {
     const uint64_t width = exprWidthOf(expr);
-    auto pushConstant = [&]() {
+    auto pushSourceless = [&]() {
         ConnRef cr;
+        if (!degraded)
+            cr.constValue = constantText(expr, ctx, std::nullopt, twoState);
         if (!degraded && width) {
             cr.winLo = base;
             cr.winHi = base + width - 1;
@@ -26,7 +28,7 @@ void TemplateBuilder::collectConnRefs(const Expression& expr, EvalContext& ctx,
     };
     auto push = [&](std::vector<Ref>& refs, bool isExpr) {
         if (refs.empty()) {
-            pushConstant();
+            pushSourceless();
             return;
         }
         const bool windowed = !degraded && width != 0;
@@ -60,17 +62,17 @@ void TemplateBuilder::collectConnRefs(const Expression& expr, EvalContext& ctx,
             if (degraded || width == 0) {
                 for (auto* op : expr.as<ConcatenationExpression>().operands())
                     if (op)
-                        collectConnRefs(*op, ctx, out, 0, true);
+                        collectConnRefs(*op, ctx, out, 0, true, twoState);
                 return;
             }
             walkElements(
                 expr, base, width, exprWidthOf,
                 [&](const Expression& op, BitRange window) {
-                    collectConnRefs(op, ctx, out, window.lo, false);
+                    collectConnRefs(op, ctx, out, window.lo, false, twoState);
                 },
                 []() {},
                 [&](const Expression& op) {
-                    collectConnRefs(op, ctx, out, 0, true);
+                    collectConnRefs(op, ctx, out, 0, true, twoState);
                 });
             return;
         }
@@ -79,29 +81,91 @@ void TemplateBuilder::collectConnRefs(const Expression& expr, EvalContext& ctx,
             auto& rep = expr.as<ReplicationExpression>();
             const uint64_t cw = exprWidthOf(rep.concat());
             if (degraded || width == 0 || cw == 0 || width % cw != 0) {
-                collectConnRefs(rep.concat(), ctx, out, 0, true);
+                collectConnRefs(rep.concat(), ctx, out, 0, true, twoState);
+                return;
+            }
+            // Repeating a constant creates one value, regardless of the
+            // number of copies. Only repeated references need per-copy arcs.
+            if (evaluateConstant(rep.concat(), ctx)) {
+                pushSourceless();
                 return;
             }
             uint64_t cursor = base + width;
             for (uint64_t k = 0; k < width / cw; k++) {
                 cursor -= cw;
-                collectConnRefs(rep.concat(), ctx, out, cursor, degraded);
+                collectConnRefs(rep.concat(), ctx, out, cursor, degraded, twoState);
             }
             return;
         }
         case ExpressionKind::Conversion: {
             auto& conv = expr.as<ConversionExpression>();
             const uint64_t iw = exprWidthOf(conv.operand());
-            collectConnRefs(conv.operand(), ctx, out,
-                            iw == width ? base : 0,
-                            degraded || iw != width);
+            const bool integral = expr.type->isIntegral() && conv.operand().type->isIntegral();
+            if (!degraded && iw != width && integral && width) {
+                // A resized literal concatenation represents one converted value.
+                auto value = constantText(expr, ctx, BitRange(0, width - 1), twoState);
+                if (!value.empty()) {
+                    ConnRef cr;
+                    cr.constValue = std::move(value);
+                    cr.winLo = base;
+                    cr.winHi = base + width - 1;
+                    cr.windowExact = true;
+                    out.push_back(std::move(cr));
+                    return;
+                }
+            }
+            const size_t first = out.size();
+            collectConnRefs(conv.operand(), ctx, out, base,
+                            degraded || !integral, twoState || !expr.type->isFourState());
+            if (degraded)
+                return;
+            if (!integral) {
+                if (out.size() == first + 1 && !out.back().ref.sym)
+                    out.back().constValue = constantText(expr, ctx);
+                return;
+            }
+            if (iw == width || !width)
+                return;
+
+            // Unsigned widening inserts a zero segment. Signed widening
+            // extends the dependency of the segment carrying the sign bit.
+            if (width > iw && !signExtends(conv)) {
+                ConnRef pad;
+                pad.winLo = base + iw;
+                pad.winHi = base + width - 1;
+                pad.windowExact = true;
+                pad.constValue = std::to_string(width - iw) + "'b0";
+                out.insert(out.begin() + first, std::move(pad));
+            }
+            const auto limit = base + width;
+            auto begin = out.begin() + first;
+            out.erase(std::remove_if(begin, out.end(), [&](ConnRef& cr) {
+                if (!cr.windowExact)
+                    return false;
+                if (cr.winLo >= limit)
+                    return true;
+                const bool extend = width > iw && cr.winHi + 1 == base + iw &&
+                                    signExtends(conv);
+                if (cr.winHi >= limit || extend) {
+                    if (cr.positional && !extend) {
+                        auto slot = Slot::at(cr.ref, BitRange(cr.winLo, cr.winHi), true);
+                        cr.ref = narrowed(slot, BitRange(cr.winLo, limit - 1));
+                    }
+                    cr.winHi = limit - 1;
+                    if (!cr.ref.sym)
+                        cr.constValue = constantText(expr, ctx,
+                            BitRange(cr.winLo - base, width - 1), twoState);
+                }
+                cr.positional = false;
+                return false;
+            }), out.end());
             return;
         }
         case ExpressionKind::Assignment:
             // An output connection arrives wrapped in the assignment
             // bindLValue builds around it; the lvalue is the connection.
             collectConnRefs(expr.as<AssignmentExpression>().left(), ctx, out,
-                            base, degraded);
+                            base, degraded, twoState);
             return;
         default: {
             std::vector<Ref> refs;
@@ -368,7 +432,8 @@ void TemplateBuilder::buildInstanceConns(Build& b, const InstanceSymbol& child, 
         collectConnRefs(*connExpr, evalCtx, nets);
         if (nets.empty()) {
             TplConn tc;
-            tc.kind = ConnKind::Constant;
+            tc.constantReprId = writer.internConstant(constantText(*connExpr, evalCtx));
+            tc.kind = tc.constantReprId ? ConnKind::Constant : ConnKind::Unevaluated;
             tc.childTerm = termIdx;
             tc.ordinal = nextOrdinal();
             tc.termExact = 1;   // the whole formal, trivially
@@ -384,8 +449,7 @@ void TemplateBuilder::buildInstanceConns(Build& b, const InstanceSymbol& child, 
         // walk positions elements against the wrong width and claims a
         // one-to-one mapping across a truncation. The declared terminal
         // width is the authority; when the two disagree, every element's
-        // position is unstatable and no mapping is per-bit -- the same
-        // degradation a width-changing conversion already gets.
+        // position is unstatable without an explicit conversion.
         const int64_t declaredWidth = slotWidth;
         const bool widthMismatch =
             formalWidth && declaredWidth > 0 &&
@@ -414,7 +478,9 @@ void TemplateBuilder::buildInstanceConns(Build& b, const InstanceSymbol& child, 
                 tc.termExact = 0;
             }
             if (!cn.ref.sym) {
-                tc.kind = ConnKind::Constant;
+                if (!widthMismatch && (!inArray || exprWidthOf(*connExpr) == uint64_t(slotWidth)))
+                    tc.constantReprId = writer.internConstant(cn.constValue);
+                tc.kind = tc.constantReprId ? ConnKind::Constant : ConnKind::Unevaluated;
                 c.conns.push_back(std::move(tc));
                 continue;
             }
@@ -567,7 +633,8 @@ void TemplateBuilder::buildUnresolvedConns(Build& b, const UninstantiatedDefSymb
         collectConnRefs(*expr, evalCtx, nets);
         if (nets.empty()) {
             TplConn tc;
-            tc.kind = ConnKind::Constant;
+            tc.constantReprId = writer.internConstant(constantText(*expr, evalCtx));
+            tc.kind = tc.constantReprId ? ConnKind::Constant : ConnKind::Unevaluated;
             tc.childTerm = termSlot;
             tc.loc = at;
             c.conns.push_back(std::move(tc));
@@ -581,7 +648,8 @@ void TemplateBuilder::buildUnresolvedConns(Build& b, const UninstantiatedDefSymb
             tc.loc = at;
             // No formal knowledge: the terminal side stays NULL.
             if (!cn.ref.sym) {
-                tc.kind = ConnKind::Constant;
+                tc.constantReprId = writer.internConstant(cn.constValue);
+                tc.kind = tc.constantReprId ? ConnKind::Constant : ConnKind::Unevaluated;
                 c.conns.push_back(std::move(tc));
                 continue;
             }

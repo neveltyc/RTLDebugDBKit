@@ -300,7 +300,9 @@ int32_t TemplateBuilder::addHierRef(Build& b, bool isWrite, const Ref& r,
                                ofLevel ? branch : -1);
     if (auto it = b.hierSeen.find(key); it != b.hierSeen.end())
         return it->second;
-    std::string text = canonicalPath(r.origin, eval);
+    std::string text = canonicalPath(r.origin, [&](const Expression& index) {
+        return evaluateConstant(index, eval);
+    });
     if (text.empty())
         text = normalizedText(r.origin, sourceManager);
     // The symbol knows its own name, and that is always a usable path.
@@ -758,9 +760,12 @@ void TemplateBuilder::buildTemplate(Template& t, const InstanceBodySymbol& body)
     if (auto* scope = analysis.getAnalyzedScope(body)) {
         t.analysedBody = true;
         for (auto& proc : scope->procedures)
-            buildProcedure(b, proc);
+            buildProcedure(b, *proc.analyzedSymbol, &proc);
     }
-    buildNetInitialisers(b, body);
+    forEachOfKind<SymbolKind::Net, NetSymbol>(body, [&](const NetSymbol& net) {
+        if (net.getInitializer())
+            buildProcedure(b, net, nullptr);
+    });
     buildNetAliases(b, body);
     // Primitives before children: an anonymous gate and an unnamed
     // instantiation in one scope are siblings drawing from one counter, so
@@ -879,9 +884,9 @@ void TemplateBuilder::buildTermMaps(Build& b, const InstanceBodySymbol& body) {
 }
 
     // One procedure: its row, its sensitivity, and its statements.
-void TemplateBuilder::buildProcedure(Build& b, const AnalyzedProcedure& proc) {
-    const Symbol& sym = *proc.analyzedSymbol;
-    const bool isContinuous = sym.kind == SymbolKind::ContinuousAssign;
+void TemplateBuilder::buildProcedure(Build& b, const Symbol& sym, const AnalyzedProcedure* proc) {
+    const bool netInit = sym.kind == SymbolKind::Net;
+    const bool isContinuous = netInit || sym.kind == SymbolKind::ContinuousAssign;
     const TplLoc procAt = locator.locate(sym.location);
     EvalContext evalCtx(sym);
 
@@ -908,7 +913,7 @@ void TemplateBuilder::buildProcedure(Build& b, const AnalyzedProcedure& proc) {
     b.curScope = b.decl->scopeForSymbol(sym);
     b.curStmt = -1;
 
-    auto& sens = proc.getSensitivityList();
+    const auto* timing = proc ? proc->getSensitivityList().timingControl : nullptr;
     // Sensitivity rows carry the procedure's location. An event whose
     // expression is not a plain net keeps net NULL and its reads land as
     // expr_ref role='event' on a synthetic event_control statement --
@@ -924,7 +929,7 @@ void TemplateBuilder::buildProcedure(Build& b, const AnalyzedProcedure& proc) {
     if (procIdx >= 0) {
         std::vector<std::pair<const Expression*, Edge>> raw;
         std::vector<const Expression*> iffs;
-        collectEdgeEvents(sens.timingControl, raw, &iffs);
+        collectEdgeEvents(timing, raw, &iffs);
         for (auto& [expr, edge] : raw)
             addProcEvent(b, procIdx, -1, expr, edge, EventKind::Sensitivity, procAt,
                          evalCtx, sensReadStmt);
@@ -1064,14 +1069,16 @@ void TemplateBuilder::buildProcedure(Build& b, const AnalyzedProcedure& proc) {
                 std::move(node));
         },
         evalCtx);
-    walker.sensitivityTiming = sens.timingControl;
+    walker.sensitivityTiming = timing;
     walker.budget = &b.callBudget;
     walker.truncated = &b.truncatedCalls;
     walker.callSiteSlot = &b.curCallSite;
     walker.stmtSlot = &b.curStmt;
-    walker.allocCallSite = [&b](const SubroutineSymbol& sub, int64_t depth,
-                                bool bindable) -> int32_t {
+    walker.allocCallSite = [&](const SubroutineSymbol& sub, int64_t depth, bool bindable,
+                               BranchId enclosing, SourceLocation where) -> int32_t {
         TplCallSite cs;
+        cs.loc = locator.locate(where, procAt);
+        cs.enclosingBranch = enclosing < 0 ? -1 : b.branchBase + enclosing;
         // NULL for a call in a control expression (`if (f())`): it has no
         // owning statement, and b.curStmt there is a stale earlier one.
         cs.callerStmt = bindable ? b.curStmt : -1;
@@ -1082,12 +1089,21 @@ void TemplateBuilder::buildProcedure(Build& b, const AnalyzedProcedure& proc) {
         b.t->callSites.push_back(std::move(cs));
         return idx;
     };
-    if (isContinuous) {
+    if (sym.kind == SymbolKind::ContinuousAssign) {
         walker.pendingDelay = delayText(
             sym.as<ContinuousAssignSymbol>().getDelay());
     }
 
-    if (sym.kind == SymbolKind::ProceduralBlock)
+    if (netInit) {
+        // A net initializer has no AssignmentExpression. Emit its target
+        // before visiting calls so their bindings name the declaration.
+        const auto& net = sym.as<NetSymbol>();
+        const auto& init = *net.getInitializer();
+        Ref dst{&net, BitInterval::whole(), true};
+        walker.emitAssignmentLike(dst, init, SourceRange(sym.location, sym.location));
+        init.visit(walker);
+    }
+    else if (sym.kind == SymbolKind::ProceduralBlock)
         sym.as<ProceduralBlockSymbol>().getBody().visit(walker);
     else if (isContinuous)
         sym.as<ContinuousAssignSymbol>().getAssignment().visit(walker);
@@ -1158,7 +1174,7 @@ void TemplateBuilder::buildProcedure(Build& b, const AnalyzedProcedure& proc) {
         }
     }
 
-    if (!reached && !proc.getDrivers().empty())
+    if (!reached && proc && !proc->getDrivers().empty())
         stats.emptyProcedures++;
     b.curProc = -1;
     b.curStmt = -1;
@@ -1463,6 +1479,7 @@ void TemplateBuilder::fileAssignment(Build& b, const std::vector<TargetRecord>& 
     if (haveTarget && !anySource) {
         if (targetIdx >= 0) {
             TplDep d;
+            d.constantReprId = writer.internConstant(rec.constValue);
             d.src.net = -1;
             d.tgt.net = dstNet;
             d.stmt = stmt;
@@ -1479,6 +1496,7 @@ void TemplateBuilder::fileAssignment(Build& b, const std::vector<TargetRecord>& 
             // trace back from the far net said nothing wrote it.
             TplDep d;
             d.kind = DepKind::Data;
+            d.constantReprId = writer.internConstant(rec.constValue);
             d.sourceless = true;
             d.stmt = stmt;
             d.tgt.href = tgtHref;
@@ -1541,32 +1559,30 @@ void TemplateBuilder::fileBinding(Build& b, const BindNode& n, const TplLoc& at,
     const bool reads = n.reads;
     const bool writes = n.writes;
     const int mapExact = n.pair.mapExact ? 1 : 0;
-    if (!n.formal || (!actual.sym && !n.constantActual))
+    if (!n.formal)
         return;
     const int32_t stmt = n.bindable ? b.curStmt : -1;
     const int32_t formalNet = b.decl->netFor(*n.formal);
-    if (n.constantActual) {
-        // `data` with no source is what `constant` means, and it is what the
-        // same tie-off written as a port connection already records -- not
-        // `procedure`, which says a call reached a formal this body cannot
-        // name. A source-less dependency is anchored by a target row, here
-        // as everywhere: the call is the statement that writes the formal.
-        // A call inside a CONDITION has no statement row to anchor to and
-        // records nothing, as its write-back does not either.
-        if (formalNet < 0 || stmt < 0)
+    if (!actual.sym) {
+        if (formalNet < 0)
             return;
-        TplStmtRef tr;
-        tr.stmt = stmt;
-        tr.ordinal = b.t->stmts[size_t(stmt)].nextTarget++;
-        tr.net = formalNet;
-        tr.r = rangeOf(n.pair.tgt);
-        const int32_t targetIdx = int32_t(b.t->targets.size());
-        b.t->targets.push_back(std::move(tr));
         TplDep d;
-        d.src.net = -1;
         d.tgt.net = formalNet;
         d.stmt = stmt;
-        d.targetRef = targetIdx;
+        const auto width = bitWidthOf(*n.formal);
+        d.constantReprId = writer.internConstant(constantText(
+            *n.actualOrigin, evalCtx, width ? std::optional(BitRange(0, width - 1)) : std::nullopt,
+            !n.formal->getType().isFourState()));
+        // A guard has a call site but no statement to own a target.
+        if (stmt >= 0) {
+            TplStmtRef tr;
+            tr.stmt = stmt;
+            tr.ordinal = b.t->stmts[size_t(stmt)].nextTarget++;
+            tr.net = formalNet;
+            tr.r = rangeOf(n.pair.tgt);
+            d.targetRef = int32_t(b.t->targets.size());
+            b.t->targets.push_back(std::move(tr));
+        }
         d.kind = DepKind::Data;
         d.tgtR = rangeOf(n.pair.tgt);
         d.callSite = b.curCallSite;
@@ -1608,12 +1624,6 @@ void TemplateBuilder::fileBinding(Build& b, const BindNode& n, const TplLoc& at,
             // v_driver would say nothing does -- a package task that plainly
             // writes its output actual reading as undriven.
             //
-            // The formal cannot be named as the source: at a call site it
-            // is a symbol with no expression of its own, so there is no
-            // reference text to resolve. A NULL source is the honest answer
-            // and the one the vocabulary already has -- `data` is the kind
-            // that must not be used here, since a source-less `data` row is
-            // what `constant` means.
             // A call written inside a CONDITION belongs to no statement this
             // schema records, so there is no stmt_target to hang the write
             // on -- stmt_target.stmt_id is NOT NULL, and rightly, since a
@@ -1724,66 +1734,6 @@ void TemplateBuilder::fileBinding(Build& b, const BindNode& n, const TplLoc& at,
         d.callSite = b.curCallSite;
         b.t->deps.push_back(std::move(d));
     }
-}
-
-    /// `wire w = a & b;` -- the LRM's continuous assignment spelled as a
-    /// declaration, through the same slot machinery as `assign`.
-void TemplateBuilder::buildNetInitialisers(Build& b, const InstanceBodySymbol& body) {
-    EvalContext evalCtx(body);
-    b.curProc = -1;
-    forEachOfKind<SymbolKind::Net, NetSymbol>(body, [&](const NetSymbol& net) {
-        const Expression* init = net.getInitializer();
-        if (!init)
-            return;
-        const TplLoc at = locator.locate(net.location);
-        std::vector<Slot> rhs;
-        filteredConstants = 0;
-        collectSlots(*init, evalCtx, 0, rhs);
-        {
-            std::vector<Ref> callReads;
-            std::set<const SubroutineSymbol*> active;
-            collectCallReadsInto(*init, active, callReads);
-            for (auto& r : callReads)
-                rhs.push_back(Slot::unpositioned(r));
-        }
-        const int64_t droppedConstants = filteredConstants;
-        evalCtx.reset();
-
-        const uint64_t netWidth = bitWidthOf(net);
-        Ref dstRef;
-        dstRef.sym = &net;
-        // A net initialiser drives all of the net; whole and exact is the
-        // genuine answer, not a parity default.
-        dstRef.cover = BitInterval::whole();
-        dstRef.exact = true;
-        const Slot dstSlot = netWidth
-                                 ? Slot::at(dstRef, BitRange(0, netWidth - 1), true)
-                                 : Slot::unpositioned(dstRef);
-        std::vector<PairedSrc> pairs;
-        for (auto& srcSlot : rhs) {
-            if (!srcSlot.ref.sym)
-                continue;
-            std::optional<BitRange> span;
-            if (!slotsOverlap(dstSlot, srcSlot, span))
-                continue;
-            pairs.push_back(PairedSrc{narrowed(srcSlot, span),
-                                      narrowed(dstSlot, span),
-                                      dstSlot.positional && srcSlot.positional,
-                                      srcSlot.ref});
-        }
-        // The generate level that declares it, not the instance. forEachOfKind
-        // descends into generate blocks, so hard-coding 0 filed `wire w = …`
-        // inside `g[0]` under the instance node -- while the net row for the
-        // same declaration was filed correctly, so the two tables contradicted
-        // each other, and one generate iteration's initialiser could not be
-        // told from another's.
-        b.curScope = b.decl->scopeForSymbol(net);
-        fileAssignment(b, {TargetRecord{dstSlot.ref, std::move(pairs)}}, {},
-                       at, /*seq=*/-1, /*blocking=*/false, droppedConstants,
-                       /*inSubroutine=*/false, std::string(),
-                       /*isContinuous=*/true, "assign", evalCtx);
-        b.curStmt = -1;
-    });
 }
 
     /// `alias a = b;` binds nets into one object.
