@@ -25,7 +25,17 @@ module proc_writes(input logic clk, rst_n, en, d);
     always @(posedge (clk & en)) event_q <= d;
     always @(en or d) level_q[en] = d;
     always @* implicit_q = d;
+    logic empty_q;
+    always @* empty_q = 1'b0;
     always #5 delayed = d;
+    always begin
+        @(posedge clk);
+        $display(d);
+    end
+    always begin
+        $display(d);
+        @(posedge clk);
+    end
 
     // The two additional waits must not change the header's classification.
     always @(posedge clk) begin

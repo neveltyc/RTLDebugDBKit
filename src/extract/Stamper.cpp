@@ -278,7 +278,8 @@ private:
             row.instId = instId;
             row.scopeNodeId = scopeNode[size_t(p.scope)];
             row.procedureKind = word(p.kind);
-            row.sensitivityKind = word(p.sensitivity);
+            if (p.sensitivity)
+                row.sensitivityKind = word(*p.sensitivity);
             row.ordinal = int64_t(i);
             row.fileId = p.loc.fileId;
             row.line = p.loc.line;
@@ -741,6 +742,7 @@ private:
     /// resolve onto these nets. Package module ids follow the definition
     /// modules; nodes and nets draw from the same counters as everything else.
     void stampPackages() {
+        TypeLayouts layouts(writer);
         int64_t nextModuleId = int64_t(moduleCount);
         const PackageSymbol* stdPkg = &compilation.getStdPackage();
         for (auto* pkg : compilation.getPackages()) {
@@ -792,7 +794,7 @@ private:
                 nrow.name = escapedSegment(vs.name);
                 nrow.declarationKind = declarationKindOf(vs);
                 nrow.dataTypeId = writer.internDataType(typeOf(vs));
-                nrow.typeLayoutId = typeLayoutOf(vs.getType(), writer);
+                nrow.typeLayoutId = layouts.intern(vs.getType());
                 if (const uint64_t w = bitWidthOf(vs))
                     nrow.width = static_cast<int64_t>(w);
                 nrow.isImplicit = vs.kind == SymbolKind::Net &&

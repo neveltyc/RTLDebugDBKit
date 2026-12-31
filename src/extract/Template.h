@@ -112,7 +112,7 @@ struct TplTermMap {
 struct TplProcedure {
     int32_t scope = 0;
     ProcKind kind = ProcKind::Always;
-    SensitivityKind sensitivity = SensitivityKind::None;
+    std::optional<SensitivityKind> sensitivity;
     TplLoc loc;
 };
 

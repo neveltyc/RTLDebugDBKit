@@ -6,8 +6,35 @@
 
 package layout_pkg;
     typedef struct packed { logic valid; } flag_t;
+    typedef struct packed { logic valid; } other_flag_t;
     flag_t saved;
 endpackage
+
+class layout_class #(int N);
+    typedef struct packed { logic valid; } flag_t;
+endclass
+
+module dimension_probe #(parameter type T);
+    T value;
+    if ($dimensions(value) == 2) begin : dimension
+        logic marker;
+    end
+endmodule
+
+module layout_probe #(parameter type T);
+    if (type(T) == type(layout_pkg::flag_t)) begin : matched
+        logic marker;
+    end
+    if ($typename(T) == "reg") begin : spelling
+        logic marker;
+    end
+    if ($typename(T) == "realtime") begin : real_spelling
+        logic marker;
+    end
+    if (type(T) == type(layout_class#(0)::flag_t)) begin : class_match
+        logic marker;
+    end
+endmodule
 
 // Both specializations pass "layout_source.word_t" as T. The same member
 // select must land on different bits even though both words are eight bits.
@@ -75,6 +102,18 @@ module layout(input logic [7:0] x, input logic [7:7] singleton,
     localparam descending_t B = '{1,2};
     layout_value #(A) va();
     layout_value #(B) vb();
+    layout_probe #(layout_pkg::flag_t) flag_a();
+    layout_probe #(layout_pkg::other_flag_t) flag_b();
+    layout_probe #(logic) plain();
+    layout_probe #(reg) register_type();
+    layout_probe #(real) plain_real();
+    layout_probe #(realtime) real_time();
+    layout_probe #(layout_class#(0)::flag_t) class_a();
+    layout_probe #(layout_class#(1)::flag_t) class_b();
+    typedef logic bit_list_t[];
+    typedef logic [0:0] vector_list_t[];
+    dimension_probe #(bit_list_t) bit_list();
+    dimension_probe #(vector_list_t) vector_list();
 
     logic one [-4:-4];
     logic [-1:2][3:0] mem [-2:1];
@@ -89,8 +128,11 @@ module layout(input logic [7:0] x, input logic [7:7] singleton,
     typedef logic [3:0] second_t;
     struct packed { first_t data; } first;
     struct packed { second_t data; } second;
+    struct packed { logic \a.b ; logic \d[0] ; logic \always ; } \s.t ;
+    wire escaped = \s.t .\a.b ;
 
     logic dynamic_array[];
+    struct { string text; } string_only;
     struct { logic fixed_bit; string text; } dynamic_record;
     union tagged packed { void Empty; logic [3:0] Data; } tagged_value;
 

@@ -165,7 +165,7 @@ does not apply to); solid edges are always present.
 | | `prim` | one gate, switch or UDP instance | `id → tree_node`, `inst_id → inst` |
 | objects | `net` | one connectable object of one occurrence | `inst_id → inst`, `scope_node_id → tree_node`, `data_type_id → data_type`, `type_layout_id → type_layout` |
 | | `term` | one terminal on one occurrence's boundary | `inst_id → inst`, `data_type_id → data_type`, `type_layout_id → type_layout` |
-| | `type_layout` | one array dimension or aggregate layout | `element_type_layout_id → type_layout` |
+| | `type_layout` | a scalar leaf, array dimension or aggregate layout | `element_type_layout_id → type_layout` |
 | | `type_member` | one named struct or union field | `type_layout_id`/`member_type_layout_id → type_layout`, `data_type_id → data_type` |
 | | `term_map` | one segment of a terminal's inside | `term_id → term`, `inner_net_id → net` |
 | | `net_conn` | one segment of a terminal's outside | `term_id → term`, `outer_net_id → net`, `outer_intf_inst_id → inst`, `outer_hier_ref_id → hier_ref`, `constant_repr_id → constant_repr` |
@@ -240,8 +240,8 @@ levels — the ancestry `tree_node` already encodes, denormalised one hop
 because every ownership rule walks it; the verifier holds the two encodings
 equal. `param_signature` is the elaborated parameter values, normalised,
 in declaration order, localparams included. Extraction templates are grouped
-by definition and matching parameters. Equal display strings alone do not
-identify a specialization. Each occurrence gets fresh ids and
+by definition, elaborated parameters and binding context. Equal display
+strings alone do not identify a specialization. Each occurrence gets fresh ids and
 its cross-instance references are resolved when stamped.
 Location is the instantiation site; the root has none.
 
@@ -268,34 +268,38 @@ statement's rows.
 ### Objects
 
 `net.type_layout_id` and `term.type_layout_id` describe each object's own
-elaborated type. A scalar bit has NULL here. A dimension such as `[7:7]` and
-a one-bit struct retain a layout. Interface ports, unresolved terminals and
-types without a complete supported layout also have NULL. Supported leaves
-are integral. Enums use their base type. Dynamic containers, tagged unions
-and aggregates containing unsupported members have no layout.
+elaborated type. NULL means no complete supported layout is available.
+Examples include interface ports, unresolved terminals, dynamic containers,
+tagged unions and aggregates containing unsupported members. A selectable
+width of one alone cannot establish that an object is a scalar.
 
 **`type_layout`** has `id, layout_kind, width, left_index, right_index,
 element_width, element_type_layout_id`. Layouts share a row when these
 attributes and the ordered member records match, including member type
 text. Child rows precede their parents. IDs are local to the export.
 
+* `scalar` is the shared one-bit leaf for integral layouts. It has no
+  dimension columns or members. Enums use their base type. A one-element
+  dimension such as `[7:7]` and a one-bit struct each retain their own node.
 * `packed_array` and `unpacked_array` describe one dimension each. The
   signed left and right bounds preserve declaration order. Built-in integers
   use `[width-1:0]`. Check that index `i` is in bounds, then multiply
   `element_width` by `abs(i-right_index)` for packed dimensions or
   `abs(i-left_index)` for unpacked dimensions. Add this offset and follow
-  `element_type_layout_id` for the next dimension or aggregate. NULL ends
-  the path at a scalar.
+  `element_type_layout_id` to the element layout. `element_width` equals
+  the child's width and lets a query compute a stride without a self-join.
 * `packed_struct`, `unpacked_struct`, `packed_union` and `unpacked_union`
   leave the four dimension columns NULL. Follow `type_member` by layout ID.
 
 **`type_member`** has primary key `(type_layout_id, ordinal)` in declaration
-order, starting at zero. `name` is unique within the parent. The inclusive
-`lo, hi` are relative to that parent in the same flattened space as a net
+order, starting at zero. `name` is unique within the parent. Bind the whole
+escaped segment, including the trailing space, for names such as `\a.b `.
+The inclusive `lo, hi` are relative to that parent in the same flattened space as a net
 select. Struct members partition the width. Union members overlap, so a bit
 can match several names. Add `lo` before descending into
-`member_type_layout_id` (NULL for a scalar). `data_type_id` gives the
-member's display text.
+`member_type_layout_id`, which is always present. `data_type_id` gives the
+member's display text, retaining typedef names and omitting generated
+anonymous type suffixes.
 
 **`net`** — every object that can be driven, read or wired: nets and
 variables, of the instance body and its generate scopes, and — because a
@@ -378,10 +382,20 @@ bodies do not get procedure rows: their statements belong to the calling
 procedure — a `=` inside a function reached from an `assign` is still
 `blocking`, and executes in no procedure (`proc_id` NULL).
 
-`sensitivity_kind` records slang's sensitivity analysis. `explicit` has
-header events, `implicit` has an inferred read set (e.g. `always_comb`),
-`dynamic` has timing such as a leading delay or an event inside the body,
-and `none` has no sensitivity list, including `initial` and `final`.
+`sensitivity_kind` records the effective procedural sensitivity.
+
+| Value | Meaning |
+|---|---|
+| `explicit` | A leading event list, including the first statement of an outer block as in `always begin @(posedge clk); ... end`. |
+| `implicit` | An inferred read set, e.g. `always_comb`, `always_latch` or a leading `@*` with reads. |
+| `dynamic` | Timing such as a leading delay or an event after another statement, e.g. `always begin q = d; @(clk); end`. |
+| `none` | No effective list, including valid `initial` and `final` blocks and an empty implicit read set on `@*`. |
+| NULL | Sensitivity is unavailable because analysis failed, or the row represents a standalone assertion. |
+
+slang represents module-level assertions as synthetic `always` processes.
+An event in `assert property (@(posedge clk) ...)` clocks the property.
+It contributes no process header event. An assertion inside a procedural
+block keeps that block's context.
 
 A body is walked **once per call site**, not once per subroutine. The
 statements are the effect of *that* call, so they carry its gating stack
@@ -822,6 +836,9 @@ asserts all of it on every export. Ground rules:
   one row per `conn_arc` through `UNION ALL`. It normalizes ranges and mapping
   precision but does not compute reachability or copy `net_dep` into another
   table.
+* `v_proc_write` is a composite view of direct assignment targets. The
+  non-NULL key identifies the source relation, `target_id` for local writes
+  and `hier_ref_id` for outward writes. Exactly one key is present.
 * Not every id the contract publishes has a view to follow it into.
   `expr_ref` and `prim` are named by `v_net_attachment`,
   `v_net_dep`, `v_driver` and `v_load` and have none — a consumer that needs
@@ -918,7 +935,7 @@ outer_net_id, outer_inst_id, outer_net_name, term_id, term_inst_id,
 term_name, direction, conn_kind, ordinal, outer_lo, outer_hi,
 outer_exact, term_lo, term_hi, term_exact, map_exact,
 outer_intf_inst_id, outer_hier_ref_id, file_path, src_path, src_line,
-src_col, const_value, end_line, end_col`. Not composed with `term_map`; `v_driver`/`v_load` are the
+src_col, const_value, src_end_line, src_end_col`. Not composed with `term_map`; `v_driver`/`v_load` are the
 composition.
 
 **`v_net_dep`** — one row per dependency: `dep_id,
@@ -1084,7 +1101,7 @@ crossing, never NULL.
 **`v_stmt`** — one row per statement: `stmt_id, inst_id,
 module_id, module_name, scope_node_id, proc_id, ordinal, sequence,
 stmt_kind, construct, assign_kind, delay, dropped_operand_count,
-call_site_id, branch_id, file_path, src_path, src_line, src_col, end_line, end_col`.
+call_site_id, branch_id, file_path, src_path, src_line, src_col, src_end_line, src_end_col`.
 
 **`v_stmt_target`** — one row per target reference: `target_id, stmt_id,
 ordinal, net_id, net_name, target_kind, lo, hi, is_exact,
@@ -1160,11 +1177,13 @@ proc_kind, ordinal, sensitivity_kind, trigger_kind, file_path, src_path,
 src_line, src_col`. Only explicit header events contribute to `trigger_kind`.
 All edges give `edge`, all levels give `level`, both give `mixed`. Without
 explicit header events the value is NULL. An expression event counts even
-when it has no single net. Waits inside the body do not participate.
+when it has no single net. Subsequent waits do not participate.
 
 **`v_proc_write`** has one row per resolved direct assignment target in a
 procedure with `target_id, hier_ref_id, stmt_id, net_id, lo, hi, is_exact,
-proc_id, proc_kind, trigger_kind, assign_kind, construct, branch_id, call_site_id`.
+proc_id, proc_kind, trigger_kind, assign_kind, construct, branch_id, call_site_id,
+inst_id, net_inst_id, net_name`. `inst_id` owns the procedure. `net_inst_id`
+owns the target and anchors `net_name`. They can differ for hierarchical writes.
 Exactly one of `target_id` (local `stmt_target.id`) and `hier_ref_id`
 (resolved outward `hier_ref.id`) is set. The target must have a data
 dependency in the statement's own call context. Input bindings, copy-back,
@@ -1263,8 +1282,9 @@ path. Lines and byte columns start at 1. Ends are exclusive. A range uses
 the row's file and spans the written source, with macro positions mapped
 to the invocation. Check the file digest before slicing.
 
-* `stmt` and `net_conn` use `line, col` (`src_line, src_col` in views)
-  through `end_line, end_col`. Both end columns are NULL when only a
+* `stmt` and `net_conn` use `line, col` through `end_line, end_col`.
+  Their views expose `src_line, src_col` through `src_end_line, src_end_col`.
+  Both end columns are NULL when only a
   navigation point is known, including synthetic sensitivity rows, empty
   and defaulted connections, and connections located only by the instance.
   A cross-file or remapped endpoint also leaves the pair NULL.

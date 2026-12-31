@@ -172,6 +172,8 @@ Full definitions are in [`doc/designdb-schema.md`](doc/designdb-schema.md).
 | `src_line`, `src_col` | Source location |
 | `width` | Bit width |
 | `symbol_role` | Declaration role of a net or variable |
+| `type_layout_id` | Bit layout. Scalars share a `scalar` leaf. NULL means no complete layout is available. |
+| `sensitivity_kind` | Process sensitivity. `none` means no effective list. Analysis failure and standalone assertions yield NULL. |
 | `enclosing_branch_id` | Innermost branch enclosing the call |
 | `const_value` | Full four-state integer bits on `v_net_dep` and `v_net_conn`. Nonintegral constants retain kind `constant` with NULL bits. |
 | `*_kind` | Object or relation type |
@@ -274,7 +276,7 @@ FROM v_load WHERE signal_net_id = :net_id;
 
 ```sql
 -- Statement source location
-SELECT stmt_kind, src_path, src_line, src_col, end_line, end_col
+SELECT stmt_kind, src_path, src_line, src_col, src_end_line, src_end_col
 FROM v_stmt WHERE stmt_id = :stmt_id;
 ```
 
@@ -378,9 +380,9 @@ Release build on macOS arm64, schema v24. Times are medians of five fresh export
 
 | Design | Definitions | Instances | Nets | Statements | Dependencies | Connection arcs | Trace edges | Time | DB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| picorv32 | 1 | 1 | 225 | 744 | 3,373 | 0 | 3,373 | 0.04 s | 0.95 MiB |
-| tinyriscv | 26 | 43 | 870 | 1,567 | 5,248 | 451 | 5,699 | 0.06 s | 1.50 MiB |
-| VeeRwolf | 101 | 3,955 | 30,358 | 16,226 | 51,926 | 28,295 | 80,221 | 0.69 s | 20.34 MiB |
+| picorv32 | 1 | 1 | 225 | 744 | 3,373 | 0 | 3,373 | 0.02 s | 0.95 MiB |
+| tinyriscv | 26 | 43 | 870 | 1,567 | 5,248 | 451 | 5,699 | 0.03 s | 1.50 MiB |
+| VeeRwolf | 101 | 3,955 | 30,358 | 16,226 | 51,926 | 28,295 | 80,221 | 0.35 s | 20.35 MiB |
 
 ```bash
 # See per-phase timing

@@ -48,9 +48,9 @@ public:
     /// has no parent; keeping both halves of that in the constructor is what
     /// stops a caller from establishing one and forgetting the other.
     DeclIndex(Template& t, const InstanceBodySymbol& body, std::string prefix,
-              SourceLocator& locator, Writer& writer) :
+              SourceLocator& locator, Writer& writer, TypeLayouts& layouts) :
         t(t), body(body), prefix(std::move(prefix)), locator(locator),
-        writer(writer) {
+        writer(writer), layouts(layouts) {
         t.scopes.push_back(TplScope{-1, std::string()});
         scopeOf.emplace(&body.asSymbol(), 0);
     }
@@ -98,7 +98,7 @@ public:
         net.name = std::move(rel);
         net.declKind = declarationKindOf(sym);
         net.dataTypeId = writer.internDataType(typeOf(sym));
-        net.typeLayoutId = typeLayoutOf(sym.getType(), writer);
+        net.typeLayoutId = layouts.intern(sym.getType());
         if (const uint64_t w = bitWidthOf(sym))
             net.width = static_cast<int64_t>(w);
         if (sym.kind == SymbolKind::Net)
@@ -206,6 +206,7 @@ private:
     std::string prefix;
     SourceLocator& locator;
     Writer& writer;
+    TypeLayouts& layouts;
     std::unordered_map<const Symbol*, int32_t> netOf;
     std::unordered_map<const Symbol*, int32_t> scopeOf;
 };

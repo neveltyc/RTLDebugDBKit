@@ -22,9 +22,6 @@ TemplateSet TemplateBuilder::run() {
     for (auto inst : compilation.getRoot().topInstances)
         collect(*inst);
 
-    // What pass 1 grouped, before any of it is walked. A group whose chosen
-    // body has no AnalyzedScope yields a template with no procedure in it;
-    // see designdb::Stats for why that happens and why no row moves.
     for (auto& [key, group] : groups) {
         if (!analysis.getAnalyzedScope(*group.body))
             stats.unanalysedBodies++;
@@ -220,7 +217,7 @@ void TemplateBuilder::buildTerms(Template& t, const InstanceBodySymbol& body) {
                 term.kind = TermKind::Signal;
                 term.direction = directionOf(p.direction);
                 term.dataTypeId = writer.internDataType(p.getType().toString());
-                term.typeLayoutId = typeLayoutOf(p.getType(), writer);
+                term.typeLayoutId = layouts.intern(p.getType());
                 if (const uint64_t w = flattenedWidth(p.getType()))
                     term.width = static_cast<int64_t>(w);
                 break;
@@ -230,7 +227,7 @@ void TemplateBuilder::buildTerms(Template& t, const InstanceBodySymbol& body) {
                 term.kind = TermKind::Signal;
                 term.direction = directionOf(mp.direction);
                 term.dataTypeId = writer.internDataType(mp.getType().toString());
-                term.typeLayoutId = typeLayoutOf(mp.getType(), writer);
+                term.typeLayoutId = layouts.intern(mp.getType());
                 if (const uint64_t w = flattenedWidth(mp.getType()))
                     term.width = static_cast<int64_t>(w);
                 break;
@@ -745,7 +742,7 @@ bool TemplateBuilder::segsFromAncestry(const InstanceBodySymbol* stopBody,
 void TemplateBuilder::buildTemplate(Template& t, const InstanceBodySymbol& body) {
     // The index first: its constructor establishes scope 0, and nothing
     // below can name a net or a scope until it exists.
-    DeclIndex decl(t, body, body.getHierarchicalPath(), locator, writer);
+    DeclIndex decl(t, body, body.getHierarchicalPath(), locator, writer, layouts);
 
     // Checkers are not modelled. A CheckerInstanceSymbol is not an
     // InstanceSymbol, so the walk never reaches one and its whole
@@ -895,7 +892,39 @@ void TemplateBuilder::buildTermMaps(Build& b, const InstanceBodySymbol& body) {
     }
 }
 
-    // One procedure: its row, its sensitivity, and its statements.
+// A failed flow analysis leaves the same empty list as a valid initial
+// block. Only the None case requires checking the bound body.
+struct InvalidProcedure : ASTVisitor<InvalidProcedure, VisitFlags::AllGood | VisitFlags::Bad> {
+    bool found = false;
+    void handle(const InvalidStatement&) { found = true; }
+    void handle(const InvalidExpression&) { found = true; }
+    void handle(const InvalidTimingControl&) { found = true; }
+    void handle(const VariableDeclStatement& decl) { visitLocalInitializer(decl, *this); }
+};
+
+static std::optional<SensitivityKind> sensitivityOf(const AnalyzedProcedure& proc) {
+    auto& block = proc.analyzedSymbol->as<ProceduralBlockSymbol>();
+    if (block.isFromAssertion)
+        return std::nullopt;
+    using Kind = SensitivityList::Kind;
+    switch (proc.getSensitivityList().kind) {
+        case Kind::Implicit: return SensitivityKind::Implicit;
+        case Kind::Explicit: return SensitivityKind::Explicit;
+        case Kind::Dynamic:  return SensitivityKind::Dynamic;
+        case Kind::None:     break;
+    }
+    if (block.procedureKind == ProceduralBlockKind::AlwaysComb ||
+        block.procedureKind == ProceduralBlockKind::AlwaysLatch ||
+        (block.procedureKind == ProceduralBlockKind::AlwaysFF && proc.getTimingControls().empty()) ||
+        (proc.getInferredClock() && proc.getInferredClock()->bad()))
+        return std::nullopt;
+    InvalidProcedure invalid;
+    block.getBody().visit(invalid);
+    if (invalid.found)
+        return std::nullopt;
+    return SensitivityKind::None;
+}
+
 void TemplateBuilder::buildProcedure(Build& b, const Symbol& sym, const AnalyzedProcedure* proc) {
     const bool netInit = sym.kind == SymbolKind::Net;
     const bool isContinuous = netInit || sym.kind == SymbolKind::ContinuousAssign;
@@ -918,15 +947,8 @@ void TemplateBuilder::buildProcedure(Build& b, const Symbol& sym, const Analyzed
         // classified from the symbol rather than re-read out of the
         // construct word it also produced.
         p.kind = procKindOf(sym);
-        const auto& sensitivity = proc->getSensitivityList();
-        timing = sensitivity.timingControl;
-        using Kind = SensitivityList::Kind;
-        switch (sensitivity.kind) {
-            case Kind::None:     p.sensitivity = SensitivityKind::None; break;
-            case Kind::Implicit: p.sensitivity = SensitivityKind::Implicit; break;
-            case Kind::Explicit: p.sensitivity = SensitivityKind::Explicit; break;
-            case Kind::Dynamic:  p.sensitivity = SensitivityKind::Dynamic; break;
-        }
+        p.sensitivity = sensitivityOf(*proc);
+        timing = proc->getSensitivityList().timingControl;
         p.loc = procAt;
         procIdx = int32_t(b.t->procedures.size());
         b.t->procedures.push_back(std::move(p));

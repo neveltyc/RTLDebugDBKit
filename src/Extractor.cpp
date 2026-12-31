@@ -12,6 +12,7 @@
 #include "extract/Stamper.h"
 #include "extract/SymbolText.h"
 #include "extract/TemplateBuilder.h"
+#include "extract/TypeLayout.h"
 
 namespace designdb {
 
@@ -25,7 +26,7 @@ static bool distinctTypes(const slang::ast::InstanceBodySymbol& body,
     for (size_t i = 0; i < params.size(); ++i) {
         auto* a = detail::layoutParameter(*params[i]);
         auto* b = detail::layoutParameter(*other[i]);
-        if (a != b && (!a || !b || &a->getCanonicalType() != &b->getCanonicalType()))
+        if (a != b && (!a || !b || !detail::sameParameterLayout(*a, *b, body, cached)))
             return true;
     }
     return false;

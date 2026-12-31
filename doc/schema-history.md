@@ -18,17 +18,19 @@ instance-level object model the field reference documents.
 
 ## v24
 
-* `type_layout` and `type_member` describe fixed arrays, structs and unions.
+* `type_layout` and `type_member` describe scalar leaves, fixed arrays,
+  structs and unions. Escaped field names include their terminating space.
   `net`, `term` and their views append `type_layout_id`. Template selection
   accounts for type parameters, aggregate arguments, nested definitions,
   overrides and interface bindings. `inst.param_signature` and `inst_param`
   retain type aliases at the instantiation site.
-* `stmt`, `net_conn` and their views append `end_line, end_col`. `branch`
+* `stmt` and `net_conn` append `end_line, end_col`, exposed as
+  `src_end_line, src_end_col` in their views. `branch`
   and `v_branch` append `cond_line, cond_col, cond_end_line, cond_end_col`.
   `v_branch.is_unreachable` includes statically excluded ancestors.
-* `proc` appends `sensitivity_kind`. `v_proc` classifies explicit header
+* `proc` appends nullable `sensitivity_kind`. `v_proc` classifies explicit header
   events. `v_proc_write` exposes local and resolved hierarchical assignment
-  targets in their procedure and call context.
+  targets with separate process and target instance IDs and the target name.
 * `force` and procedural `assign` label only the immediate assignment.
   Statements inside called functions keep their own construct.
 

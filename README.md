@@ -165,6 +165,8 @@ driver、load、statement 和 dependency 都落在具体 instance 上。
 | `src_line`, `src_col` | 源码位置 |
 | `width` | 位宽 |
 | `symbol_role` | net 或变量的声明角色 |
+| `type_layout_id` | 指向位布局。标量共用 `scalar` 叶节点，NULL 表示没有完整布局 |
+| `sensitivity_kind` | 过程敏感类型。`none` 表示无有效敏感列表，分析失败或独立断言为 NULL |
 | `enclosing_branch_id` | 调用发生时所在的最内层分支 |
 | `const_value` | `v_net_dep` 和 `v_net_conn` 中的完整四态整数位串。非整数常量仍标为 `constant`，位串为 NULL |
 | `*_kind` | 对象或关系类型 |
@@ -263,7 +265,7 @@ FROM v_load WHERE signal_net_id = :net_id;
 
 ```sql
 -- 查 statement 源码位置
-SELECT stmt_kind, src_path, src_line, src_col, end_line, end_col
+SELECT stmt_kind, src_path, src_line, src_col, src_end_line, src_end_col
 FROM v_stmt WHERE stmt_id = :stmt_id;
 ```
 
@@ -365,9 +367,9 @@ macOS arm64 上的 Release 构建，schema v24。耗时取 5 次独立导出的�
 
 | 设计 | 定义 | 实例 | 网 | 语句 | 依赖 | Connection arcs | Trace edges | 耗时 | 数据库 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| picorv32 | 1 | 1 | 225 | 744 | 3,373 | 0 | 3,373 | 0.04 s | 0.95 MiB |
-| tinyriscv | 26 | 43 | 870 | 1,567 | 5,248 | 451 | 5,699 | 0.06 s | 1.50 MiB |
-| VeeRwolf | 101 | 3,955 | 30,358 | 16,226 | 51,926 | 28,295 | 80,221 | 0.69 s | 20.34 MiB |
+| picorv32 | 1 | 1 | 225 | 744 | 3,373 | 0 | 3,373 | 0.02 s | 0.95 MiB |
+| tinyriscv | 26 | 43 | 870 | 1,567 | 5,248 | 451 | 5,699 | 0.03 s | 1.50 MiB |
+| VeeRwolf | 101 | 3,955 | 30,358 | 16,226 | 51,926 | 28,295 | 80,221 | 0.35 s | 20.35 MiB |
 
 ```bash
 # 查看各阶段耗时

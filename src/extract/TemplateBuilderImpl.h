@@ -471,6 +471,7 @@ private:
     Compilation& compilation;
     AnalysisManager& analysis;
     Writer& writer;
+    TypeLayouts layouts{writer};
     SourceLocator& locator;
     Stats& stats;
     /// For whereOf and normalizedText, which read source text directly rather

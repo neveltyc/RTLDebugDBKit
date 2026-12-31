@@ -101,7 +101,7 @@ CREATE TABLE file(
 -- per occurrence.
 CREATE TABLE data_type(id INTEGER PRIMARY KEY, text TEXT UNIQUE);
 
--- One node per dimension or aggregate. Offsets are relative to the parent.
+-- Scalar leaves share a single row. Offsets are relative to the parent.
 CREATE TABLE type_layout(
     id                     INTEGER PRIMARY KEY,
     layout_kind            TEXT NOT NULL,
@@ -118,7 +118,7 @@ CREATE TABLE type_member(
     lo                    INTEGER NOT NULL,
     hi                    INTEGER NOT NULL,
     data_type_id          INTEGER NOT NULL REFERENCES data_type(id),
-    member_type_layout_id INTEGER REFERENCES type_layout(id),
+    member_type_layout_id INTEGER NOT NULL REFERENCES type_layout(id),
     PRIMARY KEY(type_layout_id, ordinal),
     UNIQUE(type_layout_id, name)) WITHOUT ROWID;
 
@@ -174,8 +174,8 @@ CREATE TABLE tree_node(
 -- encodings equal.
 --
 -- `param_signature` is the elaborated parameter values, normalised, in
--- declaration order, localparams included. Extraction templates are grouped
--- by definition identity and these values; each occurrence gets fresh ids.
+-- declaration order, localparams included. The display signature alone
+-- cannot identify a specialization with type or interface bindings.
 CREATE TABLE inst(
     id                    INTEGER PRIMARY KEY REFERENCES tree_node(id),
     module_id             INTEGER REFERENCES module(id),
@@ -367,7 +367,7 @@ CREATE TABLE proc(
     file_id        INTEGER REFERENCES file(id),
     line           INTEGER,
     col            INTEGER,
-    sensitivity_kind TEXT NOT NULL);
+    sensitivity_kind TEXT);
 
 -- One subroutine-body expansion. A task or function body is walked once per
 -- call site (its statements carry that call's gating and delay), and this is

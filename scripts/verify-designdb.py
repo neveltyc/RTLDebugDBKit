@@ -69,9 +69,9 @@ MODES = {
 # enum CHECKs. --domain-coverage requires the fixtures to produce every value.
 DOMAINS = (
     ("type_layout", "layout_kind",
-     ("packed_array", "unpacked_array", "packed_struct", "unpacked_struct",
+     ("scalar", "packed_array", "unpacked_array", "packed_struct", "unpacked_struct",
       "packed_union", "unpacked_union"), False),
-    ("proc", "sensitivity_kind", ("none", "implicit", "explicit", "dynamic"), False),
+    ("proc", "sensitivity_kind", ("none", "implicit", "explicit", "dynamic"), True),
     ("module", "def_kind", ("module", "interface", "program", "package"), False),
     ("tree_node", "node_kind",
      ("root", "instance", "generate", "primitive", "unresolved", "package"), False),
@@ -338,14 +338,16 @@ for tbl in ("net", "term"):
         SELECT count(*) FROM {tbl} n JOIN type_layout l ON n.type_layout_id=l.id
         WHERE n.width IS NOT l.width"""), f"{tbl} width agrees with its layout")
 layouts = {}
-layout_widths = {None: 1}  # A scalar leaf has no layout row.
+layout_widths = {}
 for lid, kind, width, left, right, ew, child in con.execute("""
         SELECT id, layout_kind, width, left_index, right_index, element_width,
                element_type_layout_id FROM type_layout ORDER BY id"""):
     members = list(con.execute("""
         SELECT name, lo, hi, data_type_id, member_type_layout_id FROM type_member
         WHERE type_layout_id=? ORDER BY ordinal""", (lid,)))
-    if kind.endswith("_array"):
+    if kind == "scalar":
+        valid = width == 1 and not members and (left, right, ew, child) == (None,) * 4
+    elif kind.endswith("_array"):
         valid = (not members and None not in (left, right, ew) and ew > 0
                  and width == ew * (abs(left - right) + 1)
                  and ew == layout_widths.get(child))
@@ -1311,7 +1313,7 @@ VIEW_COLUMNS = {
         "conn_kind", "ordinal", "outer_lo", "outer_hi", "outer_exact",
         "term_lo", "term_hi", "term_exact", "map_exact",
         "outer_intf_inst_id", "outer_hier_ref_id", "file_path", "src_path",
-        "src_line", "src_col", "const_value", "end_line", "end_col"],
+        "src_line", "src_col", "const_value", "src_end_line", "src_end_col"],
     "v_net_dep": [
         "dep_id", "src_net_id", "src_inst_id", "src_name",
         "src_lo", "src_hi", "src_exact", "tgt_net_id",
@@ -1348,7 +1350,7 @@ VIEW_COLUMNS = {
         "scope_node_id", "proc_id", "ordinal", "sequence",
         "stmt_kind", "construct", "assign_kind", "delay",
         "dropped_operand_count", "call_site_id", "branch_id",
-        "file_path", "src_path", "src_line", "src_col", "end_line", "end_col"],
+        "file_path", "src_path", "src_line", "src_col", "src_end_line", "src_end_col"],
     "v_stmt_target": [
         "target_id", "stmt_id", "ordinal", "net_id", "net_name",
         "target_kind", "lo", "hi", "is_exact", "call_site_id"],
@@ -1368,7 +1370,7 @@ VIEW_COLUMNS = {
     "v_proc_write": [
         "target_id", "hier_ref_id", "stmt_id", "net_id", "lo", "hi", "is_exact",
         "proc_id", "proc_kind", "trigger_kind", "assign_kind", "construct",
-        "branch_id", "call_site_id"],
+        "branch_id", "call_site_id", "inst_id", "net_inst_id", "net_name"],
     "v_proc_event": [
         "proc_event_id", "proc_id", "inst_id", "proc_kind", "stmt_id",
         "net_id", "net_name", "event_kind", "edge_kind",
@@ -1412,7 +1414,9 @@ check(one("""
         SELECT proc_id, count(*) AS n, count(edge_kind) AS edges
         FROM proc_event WHERE event_kind='sensitivity' GROUP BY proc_id
     ) e USING (proc_id)
-    WHERE (p.sensitivity_kind='explicit') != (e.n IS NOT NULL)
+    WHERE (p.sensitivity_kind IS 'explicit') != (e.n IS NOT NULL)
+       OR (p.proc_kind IN ('always_comb','always_latch')
+           AND p.sensitivity_kind='none')
        OR p.trigger_kind IS NOT CASE WHEN e.edges=0 THEN 'level'
                                     WHEN e.edges=e.n THEN 'edge'
                                     WHEN e.edges>0 THEN 'mixed' END""") == 0,
@@ -1423,7 +1427,9 @@ check(one("""
     LEFT JOIN hier_ref h ON h.id=w.hier_ref_id
     LEFT JOIN stmt s ON s.id=w.stmt_id
     LEFT JOIN v_proc p ON p.proc_id=s.proc_id
+    LEFT JOIN net n ON n.id=w.net_id
     WHERE (w.target_id IS NULL) = (w.hier_ref_id IS NULL)
+       OR (w.inst_id, w.net_inst_id, w.net_name) IS NOT (p.inst_id, n.inst_id, n.name)
        OR w.net_id IS NULL OR w.proc_id IS NULL
        OR (w.hier_ref_id IS NOT NULL AND h.access IS NOT 'write')
        OR (w.stmt_id, w.net_id, w.lo, w.hi, w.is_exact) IS NOT
@@ -2668,6 +2674,11 @@ if mode == "interfaces":
           "no reference path carries a space or a comment")
 
 if mode == "assertions":
+    check(one("""
+        SELECT count(*) FROM v_proc p JOIN stmt s USING(proc_id)
+        WHERE s.stmt_kind='assertion' AND p.proc_kind='always'
+          AND p.sensitivity_kind IS NULL AND p.trigger_kind IS NULL""") == 3,
+          "assertion wrappers do not claim procedural sensitivity")
     # A checker produces no rows at all -- not an instance, not a node, not
     # its assertion. The count is what keeps that readable, and it does not
     # make the export `partial`: a construct this tool declines is not a
@@ -4288,11 +4299,25 @@ if mode == "external":
           "and no external source is misreported as a constant")
 
 if mode == "layout":
+    check(status == "complete", "all type and dimension probes elaborate cleanly")
     check(list(con.execute("""
-        SELECT t.name, m.member_type_layout_id IS NULL
+        SELECT t.name, n.name FROM net n JOIN tree_node t ON t.id=n.inst_id
+        WHERE n.name LIKE '%.marker' ORDER BY t.name""")) == [
+            ('class_a', 'class_match.marker'), ('flag_a', 'matched.marker'),
+            ('real_time', 'real_spelling.marker'), ('register_type', 'spelling.marker'),
+            ('vector_list', 'dimension.marker')],
+          "type identity, scalar spelling and dynamic element dimensions select distinct arms")
+    check(list(con.execute(r"""
+        SELECT m.name, m.lo FROM net n JOIN type_member m USING(type_layout_id)
+        WHERE n.name='\s.t ' ORDER BY m.ordinal""")) ==
+          [("\\a.b ", 2), ("\\d[0] ", 1), ("\\always ", 0)],
+          "escaped members retain their delimiters and remain single path segments")
+    check(list(con.execute("""
+        SELECT t.name, a.layout_kind
         FROM net n JOIN tree_node t ON t.id=n.inst_id
         JOIN type_member m ON m.type_layout_id=n.type_layout_id AND m.name='data'
-        WHERE n.name='sample' ORDER BY t.name""")) == [('r0', 1), ('r1', 0)],
+        JOIN type_layout a ON a.id=m.member_type_layout_id
+        WHERE n.name='sample' ORDER BY t.name""")) == [('r0', 'scalar'), ('r1', 'packed_array')],
           "a forwarded interface retains the bound member's declared dimension")
     check(list(con.execute("""
         SELECT t.name, l.left_index, o.lo FROM net n JOIN tree_node t ON t.id=n.inst_id
@@ -4304,13 +4329,13 @@ if mode == "layout":
         WHERE n.name='vec.bit_zero'""")) == [('bv',)],
           "only the vector specialization elaborates the dimension-dependent branch")
     check(list(con.execute("""
-        SELECT t.name, m.member_type_layout_id IS NULL, a.left_index, a.right_index
+        SELECT t.name, a.layout_kind, a.left_index, a.right_index
         FROM net n JOIN tree_node t ON t.id=n.inst_id
         JOIN term p ON p.inst_id=n.inst_id AND p.type_layout_id=n.type_layout_id
         JOIN type_member m ON m.type_layout_id=n.type_layout_id AND m.name='data'
         LEFT JOIN type_layout a ON a.id=m.member_type_layout_id
         JOIN proc ON proc.inst_id=t.id WHERE n.name='p' ORDER BY t.name""")) ==
-          [('bs', 1, None, None), ('bv', 0, 0, 0)],
+          [('bs', 'scalar', None, None), ('bv', 'packed_array', 0, 0)],
           "matching one-bit structs keep scalar and vector members distinct with their processes")
     # A typedef passed through a type parameter has the same display text
     # at both sites, but the source, terminal and inner net must agree per site.
@@ -4338,10 +4363,16 @@ if mode == "layout":
         SELECT count(*) FROM net n JOIN type_member m ON m.type_layout_id=n.type_layout_id
         WHERE n.name='saved' AND m.name='valid' AND m.lo=0 AND m.hi=0""") == 1,
           "a one-bit package struct retains its named member")
+    check(list(con.execute("""
+        SELECT n.name, n.width, l.layout_kind FROM net n
+        LEFT JOIN type_layout l ON l.id=n.type_layout_id
+        WHERE n.name IN ('selected','string_only') ORDER BY n.name""")) ==
+          [('selected', 1, 'scalar'), ('string_only', 1, None)],
+          "scalar layout is distinct from an unsupported one-bit selectable object")
     check(one("""
         SELECT count(*) FROM net WHERE type_layout_id IS NULL
-        AND name IN ('selected','dynamic_array','dynamic_record','tagged_value')""") == 4,
-          "scalar, dynamic and tagged values have no fabricated layouts")
+        AND name IN ('dynamic_array','dynamic_record','tagged_value')""") == 3,
+          "dynamic and tagged values have no fabricated layouts")
     check(one("""
         SELECT count(*) FROM net n JOIN type_layout a ON a.id=n.type_layout_id
         JOIN type_layout b ON b.id=a.element_type_layout_id
@@ -4392,8 +4423,8 @@ if mode == "spans":
         return span[col - 1:].decode(errors="replace")
 
     assignments = [snippet(*row) for row in con.execute("""
-        SELECT line, col, end_line, end_col FROM stmt
-        WHERE stmt_kind='assignment' ORDER BY line, col""")]
+        SELECT src_line, src_col, src_end_line, src_end_col FROM v_stmt
+        WHERE stmt_kind='assignment' ORDER BY src_line, src_col""")]
     check(assignments == [
         "unused = en && d[0]", "equal = ((x == y))", "other = (x != y)",
         "pair = `SPAN_PAIR(x, y)", None, "return (a && b);",
@@ -4409,7 +4440,8 @@ if mode == "spans":
           "`line preserves logical navigation without promising physical slices")
 
     actuals = [snippet(*row) for row in con.execute("""
-        SELECT line, col, end_line, end_col FROM net_conn ORDER BY line, col""")]
+        SELECT src_line, src_col, src_end_line, src_end_col FROM v_net_conn
+        ORDER BY src_line, src_col""")]
     check(actuals == [None] * 2 + ["{x,\n                    y}"] * 2 + ["x && (y)"] * 2 + [None] * 6,
           "actual spans are shared, absent for default, empty and array-split connections",
           repr(actuals))
@@ -4429,6 +4461,17 @@ if mode == "spans":
 
 
 if mode == "proc_writes":
+    check(one("""
+        SELECT count(*) FROM v_proc p JOIN v_proc_write w USING(proc_id)
+        WHERE w.net_name='empty_q' AND p.sensitivity_kind='none'
+          AND p.trigger_kind IS NULL""") == 1,
+          "a valid empty implicit sensitivity list remains distinct from a failed analysis")
+    check(list(con.execute("""
+        SELECT p.sensitivity_kind, p.trigger_kind
+        FROM v_proc p JOIN stmt s USING(proc_id)
+        WHERE p.proc_kind='always' AND s.construct='$display'
+        ORDER BY p.src_line""")) == [('explicit', 'edge'), ('dynamic', None)],
+          "only a leading event inside begin-end is procedural sensitivity")
     check(one("""
         SELECT count(*) FROM v_branch WHERE depth=2
           AND static_taken IS NULL AND is_unreachable=1""") == 1,
@@ -4468,7 +4511,7 @@ if mode == "proc_writes":
     check(con.execute("""
         SELECT n.name, w.construct FROM v_proc_write w JOIN v_proc p USING (proc_id)
         JOIN net n ON n.id=w.net_id
-        WHERE p.sensitivity_kind='none' AND w.assign_kind='blocking'
+        WHERE p.proc_kind='initial' AND p.sensitivity_kind='none' AND w.assign_kind='blocking'
         ORDER BY w.stmt_id""").fetchall() == [
             ("held", "force"), ("invert.invert", "initial"),
             ("held", "proc_assign"), ("invert.invert", "initial")],
@@ -4593,6 +4636,11 @@ if mode == "folding":
           "automatic functions retain runtime input dependencies")
 
 if mode == "constant":
+    check(one("""
+        SELECT count(*) FROM v_proc_write w JOIN v_net n ON w.net_id=n.net_id
+        WHERE n.module_name='constant_table' AND w.net_name='result'
+          AND w.proc_kind='always_comb'""") == 2,
+          "both copies of a local array table retain their procedural write")
     pins = con.execute("""
         SELECT n.name, c.conn_kind, c.term_lo, c.term_hi, c.const_value
         FROM v_net_conn c JOIN tree_node n ON n.id=c.term_inst_id""").fetchall()
@@ -4960,6 +5008,14 @@ if mode == "package":
           "and a whole-array copy from a package normalizes as exact")
 
 if mode == "incomplete":
+    check(list(con.execute("""
+        SELECT proc_kind, sensitivity_kind, trigger_kind FROM v_proc p
+        JOIN tree_node t ON t.id=p.inst_id WHERE t.name='incomplete'
+        ORDER BY p.src_line""")) == [
+            ('always_ff', None, None), ('always_comb', None, None),
+            ('always_latch', None, None), ('always', None, None),
+            ('initial', None, None), ('initial', 'none', None)],
+          "failed procedure analysis stays unknown while a valid initial block has no sensitivity")
     # ---- a definition that is missing
     check(status == "partial",
           "a missing definition leaves the export partial")

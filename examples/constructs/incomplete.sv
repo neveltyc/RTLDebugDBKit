@@ -106,6 +106,16 @@ endmodule
 module incomplete(input logic clk, input logic [3:0] req, input logic a,
                   input logic b, output logic [3:0] gnt, output logic [4:0] y,
                   output logic up_ok, output logic up_gone);
+    logic ff_bad, comb_bad, latch_bad, event_bad;
+    always_ff @(posedge clk) ff_bad <= missing_ff;
+    always_comb comb_bad = missing_comb;
+    always_latch if (a) latch_bad <= missing_latch;
+    always @(posedge clk) begin
+        event_bad <= a;
+        if (b) event_bad <= missing_nested;
+    end
+    initial $display(missing_initial);
+    initial $display(a);
     unresolved u_unres (.clk(clk), .req(req), .gnt(gnt));
     anonymous  u_anon  (.a(a), .b(b), .y(y));
     up_here    u_up_ok   (.o(up_ok));

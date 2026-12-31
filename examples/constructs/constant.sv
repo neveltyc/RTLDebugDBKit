@@ -76,4 +76,11 @@ module constant_top(input logic clk, input logic [3:0] a, output logic [7:0] y);
             default: choice <= 0;
         endcase
     end
+    wire [7:0] first, second;
+    constant_table u_first(a[1:0], first), u_second(a[3:2], second);
+endmodule
+
+module constant_table(input logic [1:0] sel, output logic [7:0] result);
+    localparam logic [7:0] TBL [4] = '{0,1,2,3};
+    always_comb result = TBL[sel];
 endmodule

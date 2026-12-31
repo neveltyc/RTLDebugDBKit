@@ -224,8 +224,8 @@ SELECT
     c.line               AS src_line,
     c.col                AS src_col,
     cv.const_value       AS const_value,
-    c.end_line           AS end_line,
-    c.end_col            AS end_col
+    c.end_line           AS src_end_line,
+    c.end_col            AS src_end_col
 FROM net_conn c
 LEFT JOIN v_constant_repr cv ON cv.id=c.constant_repr_id
 JOIN term t              ON t.id = c.term_id
@@ -1001,8 +1001,8 @@ SELECT
     sf.path                 AS src_path,
     s.line                  AS src_line,
     s.col                   AS src_col,
-    s.end_line              AS end_line,
-    s.end_col               AS end_col
+    s.end_line              AS src_end_line,
+    s.end_col               AS src_end_col
 FROM stmt s
 JOIN inst i              ON i.id = s.inst_id
 LEFT JOIN module m       ON m.id = i.module_id
@@ -1122,10 +1122,14 @@ SELECT
     s.assign_kind  AS assign_kind,
     s.construct    AS construct,
     s.branch_id    AS branch_id,
-    s.call_site_id AS call_site_id
+    s.call_site_id AS call_site_id,
+    p.inst_id      AS inst_id,
+    n.inst_id      AS net_inst_id,
+    n.name         AS net_name
 FROM stmt_target t
 JOIN stmt s   ON s.id = t.stmt_id
 JOIN v_proc p ON p.proc_id = s.proc_id
+JOIN net n    ON n.id = t.net_id
 WHERE s.stmt_kind = 'assignment'
   AND EXISTS (SELECT 1 FROM net_dep d
               WHERE d.stmt_target_id = t.id AND d.dep_kind = 'data'
@@ -1134,10 +1138,11 @@ UNION ALL
 SELECT
     CAST(NULL AS INTEGER), h.id, h.stmt_id, h.resolved_net_id, h.lo, h.hi, h.is_exact,
     s.proc_id, p.proc_kind, p.trigger_kind, s.assign_kind, s.construct,
-    s.branch_id, s.call_site_id
+    s.branch_id, s.call_site_id, p.inst_id, n.inst_id, n.name
 FROM hier_ref h
 JOIN stmt s   ON s.id = h.stmt_id
 JOIN v_proc p ON p.proc_id = s.proc_id
+JOIN net n    ON n.id = h.resolved_net_id
 WHERE s.stmt_kind = 'assignment'
   AND h.access = 'write' AND h.resolved_net_id IS NOT NULL
   AND EXISTS (SELECT 1 FROM net_dep d
