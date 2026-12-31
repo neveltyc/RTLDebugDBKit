@@ -19,7 +19,7 @@ instance-level object model the field reference documents.
 ## v24
 
 * `type_layout` and `type_member` describe scalar leaves, fixed arrays,
-  structs and unions. Escaped field names include their terminating space.
+  structs and unions. Field names use canonical path-segment spelling.
   `net`, `term` and their views append `type_layout_id`. Template selection
   accounts for type parameters, aggregate arguments, nested definitions,
   overrides and interface bindings. `inst.param_signature` and `inst_param`

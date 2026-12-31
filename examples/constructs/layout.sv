@@ -81,6 +81,12 @@ module layout_bit #(parameter type T)(input T p);
     end
 endmodule
 
+module layout_names;
+    struct packed { logic \cpu3 ; logic \always ; logic \a.b ; logic \d[0] ; } s;
+    struct packed { logic cpu3; logic \always ; logic \a.b ; logic \d[0] ; } plain;
+    logic \cpu4 ;
+endmodule
+
 module layout(input logic [7:0] x, input logic [7:7] singleton,
               output logic y3, y5, selected);
     layout_source #(.W(3)) s3(x, y3);
@@ -128,8 +134,9 @@ module layout(input logic [7:0] x, input logic [7:7] singleton,
     typedef logic [3:0] second_t;
     struct packed { first_t data; } first;
     struct packed { second_t data; } second;
-    struct packed { logic \a.b ; logic \d[0] ; logic \always ; } \s.t ;
-    wire escaped = \s.t .\a.b ;
+    layout_names names();
+    wire [4:0] escaped = {names.s.\cpu3 , names.s.\always , names.s.\a.b ,
+                          names.s.\d[0] , names.\cpu4 };
 
     logic dynamic_array[];
     struct { string text; } string_only;

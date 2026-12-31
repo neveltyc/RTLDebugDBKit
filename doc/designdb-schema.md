@@ -292,8 +292,9 @@ text. Child rows precede their parents. IDs are local to the export.
   leave the four dimension columns NULL. Follow `type_member` by layout ID.
 
 **`type_member`** has primary key `(type_layout_id, ordinal)` in declaration
-order, starting at zero. `name` is unique within the parent. Bind the whole
-escaped segment, including the trailing space, for names such as `\a.b `.
+order, starting at zero. `name` is unique within the parent and follows
+the [canonical segment rules](#naming-rules).
+Bind the whole segment, including the trailing space in `\a.b `.
 The inclusive `lo, hi` are relative to that parent in the same flattened space as a net
 select. Struct members partition the width. Union members overlap, so a bit
 can match several names. Add `lo` before descending into
@@ -711,9 +712,11 @@ The table is indexed on both net ids. It stores no transitive closure.
 **`hier_ref`** — one row per (reference, direction, statement) that leaves
 its instance: an XMR, an interface member, a package item. Distinct
 bit-selects of one path are distinct references — the select lives in
-`lo/hi`, not in `path` — so the triple alone is not a key. `path` is the
-canonical text as written (selects resolved to the constants they
-elaborated to, whitespace and comments removed); `access` is
+`lo/hi`, not in `path` — so the triple alone is not a key. `path` uses
+canonical segments and evaluated indices where the reference can be
+reconstructed. Upward references can retain source spelling, including
+redundant escapes, even when resolved. Use `resolved_net_id` for identity
+and the net's layout and bit interval for member lookup. `access` is
 `read | write | connect`. The statement is part of the identity because a
 task body is walked once per call site: two calls to a task reading `u.x`
 are two statements and two rows, so "what does *this* statement read
@@ -1338,11 +1341,13 @@ ordinal, sequence, signature, width).
 * Kinds, directions and roles are their words. The words are a wire format
   fixed by this schema, not slang's enum printer. Enum values are data, not
   identifiers: they stay full words.
-* Names are stored as SystemVerilog spells them: an escaped identifier
-  keeps its backslash and its terminating space (`\g.1 `), and may contain
-  `.` and `[`. A path is therefore assembled segment by segment from
-  `tree_node` and never split on `.` — a joined path string does not
-  round-trip.
+* Canonical path segments and `type_member.name` use slang's identifier
+  spelling. Names matching `[A-Za-z_][A-Za-z0-9_$]*` are stored bare,
+  including keywords. Both `cpu3` and `\cpu3 ` map to `cpu3`, and
+  `\always ` maps to `always`. Other names keep a backslash and one
+  trailing space, as in `\g.1 ` and `\d[0] `. Assemble paths from segments
+  without splitting on dots or trimming whitespace. When emitting RTL,
+  escape keywords according to the source language.
 * `ordinal` is position in a declaration or extraction list; `sequence` is
   execution order inside a procedure. Neither is an identity.
 * Every id is issued by the exporter in one pass; 0 is never an id. The

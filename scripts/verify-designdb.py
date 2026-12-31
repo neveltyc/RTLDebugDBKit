@@ -4307,11 +4307,21 @@ if mode == "layout":
             ('real_time', 'real_spelling.marker'), ('register_type', 'spelling.marker'),
             ('vector_list', 'dimension.marker')],
           "type identity, scalar spelling and dynamic element dimensions select distinct arms")
-    check(list(con.execute(r"""
-        SELECT m.name, m.lo FROM net n JOIN type_member m USING(type_layout_id)
-        WHERE n.name='\s.t ' ORDER BY m.ordinal""")) ==
-          [("\\a.b ", 2), ("\\d[0] ", 1), ("\\always ", 0)],
-          "escaped members retain their delimiters and remain single path segments")
+    check(list(con.execute("""
+        SELECT m.name, m.lo FROM hier_ref h JOIN net n ON n.id=h.resolved_net_id
+        JOIN type_member m ON m.type_layout_id=n.type_layout_id
+        WHERE h.path='names.s.' || m.name AND (h.lo,h.hi)=(m.lo,m.hi)
+        ORDER BY m.ordinal""")) ==
+          [("cpu3", 3), ("always", 2), ("\\a.b ", 1), ("\\d[0] ", 0)],
+          "member names match canonical hierarchical reference segments")
+    check(one("""
+        SELECT count(*) FROM net s JOIN net p USING(inst_id,type_layout_id)
+        WHERE s.name='s' AND p.name='plain'""") == 1,
+          "redundant member escapes do not split identical layouts")
+    check(one("""
+        SELECT count(*) FROM hier_ref h JOIN net n ON n.id=h.resolved_net_id
+        WHERE h.path='names.cpu4' AND n.name='cpu4'""") == 1,
+          "redundant escapes follow the same convention for nets")
     check(list(con.execute("""
         SELECT t.name, a.layout_kind
         FROM net n JOIN tree_node t ON t.id=n.inst_id

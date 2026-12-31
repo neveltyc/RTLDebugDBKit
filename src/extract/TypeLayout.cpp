@@ -155,11 +155,7 @@ int64_t internLayout(const Type& t, Writer& writer, LayoutIds& ids) {
         for (const auto& field : t.as<Scope>().membersOfType<FieldSymbol>()) {
             const auto& type = field.getType();
             const int64_t lo = int64_t(field.bitOffset);
-            const auto* decl = field.getSyntax();
-            auto name = decl && decl->getFirstToken().rawText().starts_with('\\')
-                            ? "\\" + std::string(field.name) + " "
-                            : escapedSegment(field.name);
-            row.members.push_back({std::move(name), lo,
+            row.members.push_back({escapedSegment(field.name), lo,
                                    lo + int64_t(flattenedWidth(type)) - 1,
                                    writer.internDataType(memberText(type)),
                                    internLayout(layoutType(type), writer, ids)});
