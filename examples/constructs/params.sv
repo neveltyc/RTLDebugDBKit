@@ -2,8 +2,7 @@
 // released under the BSD 3-Clause License (see LICENSE)
 //
 // LRM 23.10 -- a parameterisation is part of an instance's identity, and the
-// exporter keys a template on (definition, parameter TEXT). Three ways that
-// key goes wrong, and the control for each.
+// exporter must preserve the parameters of each specialization.
 //
 //   paramfold   two values that PRINT alike. SVInt::toString renders a value
 //               with unknown bits, wider than 64 and neither all-x nor all-z
@@ -13,13 +12,8 @@
 //               elaborated. These two differ in P[1], which selects opposite
 //               generate branches, so the fold is visible in the tree.
 //
-//   typeparam   two SPELLINGS of one type. slang's instance cache folds
-//               `reg1 #(.T(alpha_t))` and `reg1 #(.T(beta_t))` onto one body
-//               and elaborates the second no further, so pass 1 ends with a
-//               parameterisation group it never gets an analysed body for.
-//               The claim is that this costs nothing: every child a template
-//               names comes from the analysed body it was built from, so all
-//               four flops are stamped and the status stays complete.
+//   typeparam   two spellings of one type. Each pair keeps both spellings
+//               and both procedures even when slang shares a body.
 //
 //   deadarm     a procedural `if` on a parameter, one variant per value.
 //               Where the generate form elaborates the untaken branch away,
@@ -77,8 +71,6 @@ endmodule
 module typeparam(input logic clk, input logic [7:0] d,
                  output logic [7:0] q0a, output logic [7:0] q0b,
                  output logic [7:0] q1a, output logic [7:0] q1b);
-    // p1 is the cache hit: its body is never elaborated past the header, and
-    // the template walk descends it all the same.
     typeparam_pair p0(.clk(clk), .d(d), .qa(q0a), .qb(q0b));
     typeparam_pair p1(.clk(clk), .d(d), .qa(q1a), .qb(q1b));
 endmodule

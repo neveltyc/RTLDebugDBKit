@@ -32,6 +32,7 @@
 #include "slang/ast/statements/LoopStatements.h"
 #include "slang/ast/statements/MiscStatements.h"
 #include "slang/ast/symbols/SubroutineSymbols.h"
+#include "slang/syntax/AllSyntax.h"
 
 #include "extract/Ref.h"
 #include "extract/SymbolText.h"
@@ -65,9 +66,6 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
     /// The delay control in force for statements below a `#d` timed statement,
     /// and for a continuous assign's own delay.
     std::string pendingDelay;
-    /// The construct word an enclosing `force`/procedural `assign` stamps
-    /// on its assignment; null outside one.
-    const char* constructOverride = nullptr;
     int64_t seq = 0;
     std::set<const SubroutineSymbol*> activeSubs;
     std::set<const ValueSymbol*> loopVars;
@@ -591,11 +589,21 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
         return allKnownTrue ? 1 : -1;
     }
 
+    // Binding can drop outer parentheses. In a list, dropping them on
+    // just the first and last expressions would leave unmatched delimiters.
+    static SourceRange writtenRange(const Expression& expr) {
+        const auto& value = expr.unwrapImplicitConversions();
+        return value.syntax ? value.syntax->sourceRange() : value.sourceRange;
+    }
+
     void handle(const ConditionalStatement& stmt) {
         BranchFrame arm;
         arm.kind = BranchKind::If;
         arm.check = checkOf(stmt.check);
         arm.where = stmt.sourceRange;
+        if (stmt.syntax && stmt.syntax->kind == syntax::SyntaxKind::ConditionalStatement)
+            arm.condition = stmt.syntax->as<syntax::ConditionalStatementSyntax>()
+                                .predicate->sourceRange();
         visitGuarded([&] {
             for (auto& cond : stmt.conditions) {
                 collectGating(*cond.expr, arm.refs);
@@ -644,6 +652,7 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
         point.caseKind = caseKindOf(stmt.condition);
         point.check = checkOf(stmt.check);
         point.where = stmt.sourceRange;
+        point.condition = writtenRange(stmt.expr);
         bool runtimeCall = hasUnsafeCall(stmt.expr);
         for (const auto& item : stmt.items)
             for (const auto* label : item.expressions)
@@ -666,6 +675,9 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
                 arm.ordinal = int32_t(arms.size());
                 arm.where = item.expressions.empty() ? item.stmt->sourceRange
                                                      : item.expressions[0]->sourceRange;
+                if (!item.expressions.empty())
+                    arm.condition = {writtenRange(*item.expressions.front()).start(),
+                                     writtenRange(*item.expressions.back()).end()};
                 if (isKnown)
                     arm.staticTaken = knownBranch == item.stmt ? 1 : 0;
                 for (auto* label : item.expressions) {
@@ -950,6 +962,7 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
             for (auto* init : stmt.initializers)
                 init->visit(*this);
             if (stmt.stopExpr) {
+                f.condition = writtenRange(*stmt.stopExpr);
                 collectGating(*stmt.stopExpr, f.refs);
                 stmt.stopExpr->visit(*this);
             }
@@ -1021,6 +1034,7 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
         BranchFrame f;
         f.kind = BranchKind::Loop;
         f.where = stmt.sourceRange;
+        f.condition = writtenRange(stmt.cond);
         visitGuarded([&] {
             collectGating(stmt.cond, f.refs);
             stmt.cond.visit(*this);
@@ -1039,6 +1053,7 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
         BranchFrame f;
         f.kind = BranchKind::Loop;
         f.where = stmt.sourceRange;
+        f.condition = writtenRange(stmt.cond);
         visitGuarded([&] {
             collectGating(stmt.cond, f.refs);
             stmt.cond.visit(*this);
@@ -1052,6 +1067,7 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
         BranchFrame f;
         f.kind = BranchKind::Loop;
         f.where = stmt.sourceRange;
+        f.condition = writtenRange(stmt.count);
         visitGuarded([&] {
             collectGating(stmt.count, f.refs);
             stmt.count.visit(*this);
@@ -1103,7 +1119,7 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
             emit(AssignmentNode{{TargetRecord{dst, std::move(pairs)}},
                                 currentBranch(), expr.sourceRange, seq++,
                                 /*blocking=*/true, dropped, subDepth > 0,
-                                pendingDelay, constructOverride});
+                                pendingDelay});
         }
         visitDefault(expr);
         if (stmtSlot)
@@ -1272,15 +1288,8 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
     }
 
     void handle(const ProceduralAssignStatement& s) {
-        // `force a = b` and procedural `assign a = b` move data exactly as
-        // a blocking assignment does, and until now produced exactly the
-        // same row -- a hijacked signal's driver could not be told from
-        // the logic it overrode. The construct word is the marker;
-        // `WHERE construct='force'` is the debug query this exists for.
-        const char* saved = constructOverride;
-        constructOverride = s.isForce ? "force" : "proc_assign";
-        visitDefault(s);
-        constructOverride = saved;
+        if (auto* assignment = s.assignment.as_if<AssignmentExpression>())
+            handle(*assignment, s.isForce ? "force" : "proc_assign");
     }
 
     void handle(const ProceduralDeassignStatement& s) {
@@ -1317,6 +1326,7 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
         point.caseKind = CaseKind::Matches;
         point.check = checkOf(stmt.check);
         point.where = stmt.sourceRange;
+        point.condition = writtenRange(stmt.expr);
         std::vector<BranchFrame> arms;
         visitGuarded([&] {
             collectGating(stmt.expr, point.refs);
@@ -1327,6 +1337,7 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
                 arm.ordinal = int32_t(arms.size());
                 arm.where = item.stmt->sourceRange;
                 if (item.filter) {
+                    arm.condition = writtenRange(*item.filter);
                     collectGating(*item.filter, arm.refs);
                     item.filter->visit(*this);
                 }
@@ -1411,10 +1422,10 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
         auto value = pairs.empty() ? constantText(src, eval, dstSlot.pos) : std::string{};
         emit(AssignmentNode{{TargetRecord{dst, std::move(pairs), std::move(value)}}, currentBranch(),
                             where, seq++, /*blocking=*/true, dropped,
-                            subDepth > 0, pendingDelay, constructOverride});
+                            subDepth > 0, pendingDelay});
     }
 
-    void handle(const AssignmentExpression& expr) {
+    void handle(const AssignmentExpression& expr, const char* construct = nullptr) {
         // The copy-back slang synthesises for an `output`/`inout` actual:
         // `bump(i0, o0)` carries an assignment to o0 whose right side is an
         // empty placeholder. It is not a statement anyone wrote, and it has
@@ -1549,7 +1560,7 @@ struct StatementWalker : public ASTVisitor<StatementWalker, VisitFlags::AllGood>
         if (!records.empty()) {
             emit(AssignmentNode{std::move(records), currentBranch(), expr.sourceRange,
                                 stmtSeq, expr.isBlocking(), droppedConstants,
-                                subDepth > 0, delay, constructOverride});
+                                subDepth > 0, delay, construct});
         }
 
         visitDefault(expr);

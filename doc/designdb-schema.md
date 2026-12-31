@@ -1,6 +1,6 @@
 # design.db — the field reference
 
-Schema version 23. The version is the *consumption contract*, not the DDL: a
+Schema version 24. The version is the *consumption contract*, not the DDL: a
 reader that does not know the number must refuse the file rather than read it
 as though the layout held. One rule: **any change to the contract bumps it.**
 The contract is the view set, each view's columns and their order, every
@@ -32,7 +32,7 @@ No database is upgraded in place: a version bump means re-exporting the RTL.
 
 ## Tables
 
-Twenty-eight tables in six groups. Every relationship is a foreign key: a
+Thirty tables in six groups. Every relationship is a foreign key: a
 column named `<x>_id` holds the primary key of another table, and nowhere
 else does `_id` appear. The map (arrow points from the table that carries
 the key to the table it references; `╌╌` marks the two same-id subtype
@@ -55,6 +55,8 @@ flowchart LR
     prim[prim]
   end
   subgraph objects
+    type_layout[type_layout]
+    type_member[type_member]
     net[net]
     term[term]
     term_map[term_map]
@@ -89,6 +91,13 @@ flowchart LR
 
   net --> inst
   net -.->|data_type_id| data_type
+  term -.->|data_type_id| data_type
+  net -.-> type_layout
+  term -.-> type_layout
+  type_layout -.->|element| type_layout
+  type_member -->|owner| type_layout
+  type_member -.->|member| type_layout
+  type_member --> data_type
   term --> inst
   term_map -->|term_id| term
   term_map -->|inner_net_id| net
@@ -154,8 +163,10 @@ does not apply to); solid edges are always present.
 | | `inst` | one module/interface/program instance occurrence | `id → tree_node`, `module_id → module`, `parent_inst_id → inst` |
 | | `inst_param` | one elaborated parameter value of one occurrence | `inst_id → inst` |
 | | `prim` | one gate, switch or UDP instance | `id → tree_node`, `inst_id → inst` |
-| objects | `net` | one connectable object of one occurrence | `inst_id → inst`, `scope_node_id → tree_node`, `data_type_id → data_type` |
-| | `term` | one terminal on one occurrence's boundary | `inst_id → inst`, `data_type_id → data_type` |
+| objects | `net` | one connectable object of one occurrence | `inst_id → inst`, `scope_node_id → tree_node`, `data_type_id → data_type`, `type_layout_id → type_layout` |
+| | `term` | one terminal on one occurrence's boundary | `inst_id → inst`, `data_type_id → data_type`, `type_layout_id → type_layout` |
+| | `type_layout` | one array dimension or aggregate layout | `element_type_layout_id → type_layout` |
+| | `type_member` | one named struct or union field | `type_layout_id`/`member_type_layout_id → type_layout`, `data_type_id → data_type` |
 | | `term_map` | one segment of a terminal's inside | `term_id → term`, `inner_net_id → net` |
 | | `net_conn` | one segment of a terminal's outside | `term_id → term`, `outer_net_id → net`, `outer_intf_inst_id → inst`, `outer_hier_ref_id → hier_ref`, `constant_repr_id → constant_repr` |
 | statements | `proc` | one always/initial/final block | `inst_id → inst`, `scope_node_id → tree_node` |
@@ -229,7 +240,8 @@ levels — the ancestry `tree_node` already encodes, denormalised one hop
 because every ownership rule walks it; the verifier holds the two encodings
 equal. `param_signature` is the elaborated parameter values, normalised,
 in declaration order, localparams included. Extraction templates are grouped
-by definition identity and these values; each occurrence gets fresh ids and
+by definition and matching parameters. Equal display strings alone do not
+identify a specialization. Each occurrence gets fresh ids and
 its cross-instance references are resolved when stamped.
 Location is the instantiation site; the root has none.
 
@@ -254,6 +266,36 @@ operators (`&`, `+`, `?:`) are not primitives — they stay inside their
 statement's rows.
 
 ### Objects
+
+`net.type_layout_id` and `term.type_layout_id` describe each object's own
+elaborated type. A scalar bit has NULL here. A dimension such as `[7:7]` and
+a one-bit struct retain a layout. Interface ports, unresolved terminals and
+types without a complete supported layout also have NULL. Supported leaves
+are integral. Enums use their base type. Dynamic containers, tagged unions
+and aggregates containing unsupported members have no layout.
+
+**`type_layout`** has `id, layout_kind, width, left_index, right_index,
+element_width, element_type_layout_id`. Layouts share a row when these
+attributes and the ordered member records match, including member type
+text. Child rows precede their parents. IDs are local to the export.
+
+* `packed_array` and `unpacked_array` describe one dimension each. The
+  signed left and right bounds preserve declaration order. Built-in integers
+  use `[width-1:0]`. Check that index `i` is in bounds, then multiply
+  `element_width` by `abs(i-right_index)` for packed dimensions or
+  `abs(i-left_index)` for unpacked dimensions. Add this offset and follow
+  `element_type_layout_id` for the next dimension or aggregate. NULL ends
+  the path at a scalar.
+* `packed_struct`, `unpacked_struct`, `packed_union` and `unpacked_union`
+  leave the four dimension columns NULL. Follow `type_member` by layout ID.
+
+**`type_member`** has primary key `(type_layout_id, ordinal)` in declaration
+order, starting at zero. `name` is unique within the parent. The inclusive
+`lo, hi` are relative to that parent in the same flattened space as a net
+select. Struct members partition the width. Union members overlap, so a bit
+can match several names. Add `lo` before descending into
+`member_type_layout_id` (NULL for a scalar). `data_type_id` gives the
+member's display text.
 
 **`net`** — every object that can be driven, read or wired: nets and
 variables, of the instance body and its generate scopes, and — because a
@@ -335,6 +377,11 @@ initial/final block, `ordinal` in declaration order. Task and function
 bodies do not get procedure rows: their statements belong to the calling
 procedure — a `=` inside a function reached from an `assign` is still
 `blocking`, and executes in no procedure (`proc_id` NULL).
+
+`sensitivity_kind` records slang's sensitivity analysis. `explicit` has
+header events, `implicit` has an inferred read set (e.g. `always_comb`),
+`dynamic` has timing such as a leading delay or an event inside the body,
+and `none` has no sensitivity list, including `initial` and `final`.
 
 A body is walked **once per call site**, not once per subroutine. The
 statements are the effect of *that* call, so they carry its gating stack
@@ -699,7 +746,7 @@ One encoding everywhere. A range is LSB-relative offsets
 into the flattened object, NOT declared indices: `logic [15:8] off` has bit
 15 at offset 7, `logic [0:7] up` has bit 0 at offset 7. A consumer that maps
 offsets straight onto declared indices mislabels every signal not declared
-`[N-1:0]`; the declared shape is recoverable from the type text.
+`[N-1:0]`. Use `type_layout` to recover the declared bounds.
 
 An aggregate is flattened into that same space, and the two kinds run in
 opposite directions — the one thing a consumer cannot guess from a single
@@ -759,14 +806,14 @@ evaluate the call.
 
 ## The stable query interface
 
-Nineteen views. Their existence, column sets and order, column semantics,
+Twenty-one views. Their existence, column sets and order, column semantics,
 NULL rules and row granularity are the contract; `verify-designdb.py`
 asserts all of it on every export. Ground rules:
 
 * A FACT view's row is one base-table row — `v_tree_node`, `v_node_path`,
   `v_net`,
   `v_term`, `v_term_map`, `v_net_conn`, `v_net_dep`,
-  `v_stmt`, `v_stmt_target`, `v_stmt_operand`, `v_proc_event`,
+  `v_stmt`, `v_stmt_target`, `v_stmt_operand`, `v_proc`, `v_proc_event`,
   `v_branch`, `v_call_site`,
   `v_hier_ref` — and
   count(view) == count(base) is checked. Every internal join is against a
@@ -781,13 +828,10 @@ asserts all of it on every export. Ground rules:
   the row behind one of those ids reads the base table this document
   describes. For `prim` that is only `prim_kind`: the node's name, def_name
   and location are already in `v_tree_node` (`node_kind='primitive'`).
-  `inst_param` and `module` likewise have no views — parameter and
-  definition queries read the base tables. The published views are the
-  stable surface, not the whole answerable surface. `hier_ref` is the
-  exception with a view of its own, `v_hier_ref`, because a trace meets it on
-  its ordinary path rather than when reaching for detail: four views publish a
-  `*_hier_ref_id` into it (`v_net_dep`'s two, `v_net_conn`'s
-  `outer_hier_ref_id`, `v_net_attachment`'s `hier_ref_id`).
+  Read parameters, definitions and bit layouts directly from `inst_param`,
+  `module`, `type_layout` and `type_member`. Resolve hierarchical reference
+  IDs from `v_net_dep`, `v_net_conn`, `v_net_attachment` and `v_proc_write`
+  through `v_hier_ref`.
 * `v_driver`, `v_load` and `v_net_attachment` are COMPOSITE: UNION ALL
   branches discriminated by their kind column, each branch's row count
   reconcilable by a formula the verifier evaluates. The dependency, event,
@@ -853,7 +897,7 @@ never split it back into segments.
 
 **`v_net`** — one row per net: `net_id, inst_id, module_id, module_name,
 param_signature, scope_node_id, net_name, decl_kind, data_type,
-width, is_implicit, file_path, src_path, src_line, src_col, symbol_role`.
+width, is_implicit, file_path, src_path, src_line, src_col, symbol_role, type_layout_id`.
 No direction column — direction belongs to terminals, and a net's port-ness
 is one `v_term_map` join away. A net's full path is its `inst_id`'s tree
 path plus `net_name` — never `scope_node_id`'s, which repeats the generate
@@ -862,7 +906,7 @@ segments `net_name` already carries (see `net`).
 **`v_term`** — one row per terminal: `term_id, inst_id,
 module_id, module_name, term_name, term_kind, direction, data_type,
 width, ordinal, modport, file_path, src_path, src_line,
-src_col`.
+src_col, type_layout_id`.
 
 **`v_term_map`** — one row per inside segment: `term_map_id, term_id,
 term_inst_id, term_name, map_ordinal, inner_net_id,
@@ -874,7 +918,7 @@ outer_net_id, outer_inst_id, outer_net_name, term_id, term_inst_id,
 term_name, direction, conn_kind, ordinal, outer_lo, outer_hi,
 outer_exact, term_lo, term_hi, term_exact, map_exact,
 outer_intf_inst_id, outer_hier_ref_id, file_path, src_path, src_line,
-src_col, const_value`. Not composed with `term_map`; `v_driver`/`v_load` are the
+src_col, const_value, end_line, end_col`. Not composed with `term_map`; `v_driver`/`v_load` are the
 composition.
 
 **`v_net_dep`** — one row per dependency: `dep_id,
@@ -1040,7 +1084,7 @@ crossing, never NULL.
 **`v_stmt`** — one row per statement: `stmt_id, inst_id,
 module_id, module_name, scope_node_id, proc_id, ordinal, sequence,
 stmt_kind, construct, assign_kind, delay, dropped_operand_count,
-call_site_id, branch_id, file_path, src_path, src_line, src_col`.
+call_site_id, branch_id, file_path, src_path, src_line, src_col, end_line, end_col`.
 
 **`v_stmt_target`** — one row per target reference: `target_id, stmt_id,
 ordinal, net_id, net_name, target_kind, lo, hi, is_exact,
@@ -1111,13 +1155,42 @@ against `v_net_conn`; `event` through `proc_event_id` against
 `dep_in`/`dep_out` through `dep_id` against `v_net_dep`;
 `named_from_outside` through `hier_ref_id` against `v_hier_ref`.
 
-**`v_proc_event`** — one row per edge event: `proc_event_id, proc_id,
+**`v_proc`** has one row per procedure with `proc_id, inst_id, scope_node_id,
+proc_kind, ordinal, sensitivity_kind, trigger_kind, file_path, src_path,
+src_line, src_col`. Only explicit header events contribute to `trigger_kind`.
+All edges give `edge`, all levels give `level`, both give `mixed`. Without
+explicit header events the value is NULL. An expression event counts even
+when it has no single net. Waits inside the body do not participate.
+
+**`v_proc_write`** has one row per resolved direct assignment target in a
+procedure with `target_id, hier_ref_id, stmt_id, net_id, lo, hi, is_exact,
+proc_id, proc_kind, trigger_kind, assign_kind, construct, branch_id, call_site_id`.
+Exactly one of `target_id` (local `stmt_target.id`) and `hier_ref_id`
+(resolved outward `hier_ref.id`) is set. The target must have a data
+dependency in the statement's own call context. Input bindings, copy-back,
+release and system-task writes are excluded. Expanded bodies contribute
+their own assignments. `force` and `proc_assign` are distinct constructs
+with blocking assignment kind. A repeated target appears once per occurrence,
+regardless of how many header events or operands the assignment has.
+
+For example, find nonblocking writes in edge-triggered processes that
+may overlap one top-level member. An inexact interval gives a candidate.
+The query makes no inference about sampling time, clock or storage.
+
+```sql
+SELECT w.stmt_id, w.proc_id, w.lo, w.hi, w.is_exact
+FROM net n JOIN type_member m ON m.type_layout_id=n.type_layout_id
+JOIN v_proc_write w ON w.net_id=n.id
+WHERE n.id=:net_id AND m.name=:field
+  AND w.trigger_kind='edge' AND w.assign_kind='nonblocking'
+  AND (w.lo IS NULL OR (w.lo<=m.hi AND w.hi>=m.lo));
+```
+
+**`v_proc_event`** — one row per event: `proc_event_id, proc_id,
 inst_id, proc_kind, stmt_id, net_id, net_name, event_kind, edge_kind,
 file_path, src_path, src_line, src_col`. The sensitivity entries of a
 procedure's header (`stmt_id` NULL) and the waits its statements make.
-`proc_kind` travels with the event because the two arrive together: "which
-flops does this net clock, on which edge" is `edge_kind` beside
-`proc_kind`, and no statement view carries either. `edge_kind` is NULL for
+`edge_kind` is NULL for
 a level-sensitive event written explicitly; `net_id` is NULL when the event
 expression is not a plain net. A point query by `net_id` seeks.
 
@@ -1126,7 +1199,10 @@ index named and its labels gathered: `branch_id, inst_id, module_id,
 module_name, parent_branch_id, depth, ordinal, branch_kind, sense, case_kind,
 check_kind, static_taken, iter_net_id, iter_name, iter_first, iter_step,
 iter_count, proc_id, call_site_id, labels, file_path, src_path, src_line,
-src_col`. `labels` is the item's evaluated label values comma-separated, for
+src_col, cond_line, cond_col, cond_end_line, cond_end_col, is_unreachable`.
+`is_unreachable` is 1 if this level or any ancestor has `static_taken=0`.
+Zero means no such proof. A nested level may have `static_taken=1` while
+an outer arm excludes it. `labels` is the item's evaluated label values comma-separated, for
 the common read; `branch_label` is the row-per-label form and the only one
 that tells a NULL value from an absent label. `proc_id` and `call_site_id`
 say where the level was walked, as they do for a statement. The chain
@@ -1180,9 +1256,29 @@ The common case does not need it: `v_driver.driver_ref` and
 directional views never joins here. What is here is the rest of the
 reference — access, where it landed, its window, its location.
 
-`file_path` is the source path relative to the export working directory;
-`src_path` the absolute path it resolved to. They answer different questions
-and neither substitutes for the other.
+### Source ranges
+
+`file_path` is the reported filename and `src_path` is the resolved input
+path. Lines and byte columns start at 1. Ends are exclusive. A range uses
+the row's file and spans the written source, with macro positions mapped
+to the invocation. Check the file digest before slicing.
+
+* `stmt` and `net_conn` use `line, col` (`src_line, src_col` in views)
+  through `end_line, end_col`. Both end columns are NULL when only a
+  navigation point is known, including synthetic sensitivity rows, empty
+  and defaulted connections, and connections located only by the instance.
+  A cross-file or remapped endpoint also leaves the pair NULL.
+* An ordinary assignment spans the expression, excluding the semicolon.
+  A net initializer spans its declarator. A return spans the statement
+  including its semicolon. Connection segments share the bound actual
+  expression, which may omit enclosing parentheses. A split that loses
+  the complete actual has no end.
+* `branch` keeps the construct location. The four `cond_*` columns form
+  a separate range in the same file or are all NULL. Both arms of an
+  `if` share its predicate. A case point spans its selector, a case item
+  its label list, and a `matches` item only its optional filter. Loops
+  span their test or repeat count. Defaults, `foreach`, `forever` and
+  loops without a test have no condition range.
 
 ## Naming rules
 
@@ -1198,7 +1294,7 @@ dictionary:
 | dependency | `dep` | expression | `expr` | definition | `def` |
 | hierarchy | `hier` | reference | `ref` | assignment | `assign` |
 | interface | `intf` | parameter | `param` | mapping | `map` |
-| database | `db` | column | `col` | | |
+| database | `db` | column | `col` | condition | `cond` |
 
 Only identifiers are abbreviated: enum values and column names are data, mostly
 the LRM's own words, so `'interface'` and `schema_version` stay spelled out.
@@ -1285,9 +1381,8 @@ row holds is not:
   statements. `stmt_kind` discriminates, and a statement-level construct
   the model does not otherwise name gets a row on the same terms — the
   procedure header's `event_control`, an `alias`, a `release`.
-* `data_type` is interned TEXT, not a `vpiTypespec` graph. The type's
-  spelling is enough to recover the declared shape; its structure is not
-  modelled.
+* `data_type` interns display text. `type_layout` and `type_member` model
+  fixed bit offsets independently of that spelling.
 
 **No counterpart in the standard.** These are this schema's own, and a
 consumer should not go looking for them in `vpi_user.h`:

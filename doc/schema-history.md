@@ -16,6 +16,22 @@ the folded model -- rows hung off a module rather than an instance -- whose
 tables (`edge`, `assignment`, `symbol`, `port`, `child`) v10 replaced with the
 instance-level object model the field reference documents.
 
+## v24
+
+* `type_layout` and `type_member` describe fixed arrays, structs and unions.
+  `net`, `term` and their views append `type_layout_id`. Template selection
+  accounts for type parameters, aggregate arguments, nested definitions,
+  overrides and interface bindings. `inst.param_signature` and `inst_param`
+  retain type aliases at the instantiation site.
+* `stmt`, `net_conn` and their views append `end_line, end_col`. `branch`
+  and `v_branch` append `cond_line, cond_col, cond_end_line, cond_end_col`.
+  `v_branch.is_unreachable` includes statically excluded ancestors.
+* `proc` appends `sensitivity_kind`. `v_proc` classifies explicit header
+  events. `v_proc_write` exposes local and resolved hierarchical assignment
+  targets in their procedure and call context.
+* `force` and procedural `assign` label only the immediate assignment.
+  Statements inside called functions keep their own construct.
+
 ## v23
 
 * `net` and `v_net` append `symbol_role` for design declarations, block

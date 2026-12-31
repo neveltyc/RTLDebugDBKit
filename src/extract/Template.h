@@ -64,6 +64,8 @@ struct TplLoc {
     int64_t fileId = 0;
     uint32_t line = 0;
     uint32_t column = 0;
+    uint32_t endLine = 0;
+    uint32_t endCol = 0;
 };
 
 struct TplRange {
@@ -82,6 +84,7 @@ struct TplNet {
     std::string name;
     std::string declKind;
     int64_t dataTypeId = 0;
+    int64_t typeLayoutId = 0;
     int64_t width = -1;
     bool isImplicit = false;
     TplLoc loc;
@@ -92,6 +95,7 @@ struct TplTerm {
     TermKind kind = TermKind::Signal;
     Direction direction = Direction::None;
     int64_t dataTypeId = 0;
+    int64_t typeLayoutId = 0;
     int64_t width = -1;
     std::string modport;
     TplLoc loc;
@@ -108,6 +112,7 @@ struct TplTermMap {
 struct TplProcedure {
     int32_t scope = 0;
     ProcKind kind = ProcKind::Always;
+    SensitivityKind sensitivity = SensitivityKind::None;
     TplLoc loc;
 };
 
@@ -166,6 +171,7 @@ struct TplBranch {
     int64_t iterStep = 0;
     bool hasProgression = false;
     TplLoc loc;
+    TplLoc condition;
     int32_t proc = -1;
     int32_t callSite = -1;
 };
@@ -339,6 +345,7 @@ struct TplChild {
     std::string name;        // ONE path segment
     enum Kind { Module, Unresolved } kind = Module;
     std::string groupKey;    // Module: which template to stamp
+    std::vector<std::pair<std::string, std::string>> parameterOverrides;
     std::string defName;     // Unresolved: the definition as written
     std::vector<std::string> unresolvedPorts;  // Unresolved: term names in order
     std::vector<TplConn> conns;

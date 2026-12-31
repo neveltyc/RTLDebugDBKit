@@ -8,8 +8,36 @@
 // plain reference or the child is a black box slang could not resolve.
 
 #include "extract/TemplateBuilderImpl.h"
+#include "slang/syntax/AllSyntax.h"
 
 namespace designdb::detail {
+
+// Binding an instance array or a MultiPort can reduce {a, b} to a single
+// operand. Its location still navigates there but cannot span the actual.
+static SourceRange connectionRange(const Symbol& port, const Expression& expr) {
+    const auto range = expr.sourceRange;
+    if (auto* p = port.as_if<PortSymbol>(); p && p->hasInitializer() &&
+        p->getInitializer() == &expr)
+        return {range.start(), {}};
+
+    const Expression* value = &expr.unwrapImplicitConversions();
+    while (!value->syntax && value->sourceRange == range) {
+        if (auto* assign = value->as_if<AssignmentExpression>())
+            value = &assign->left();
+        else if (auto* elem = value->as_if<ElementSelectExpression>())
+            value = &elem->value();
+        else if (auto* sel = value->as_if<RangeSelectExpression>())
+            value = &sel->value();
+        else if (value->kind == ExpressionKind::Concatenation)
+            return {range.start(), {}};
+        else
+            break;
+    }
+    if (value->sourceRange == range && value->syntax && value->syntax->parent &&
+        value->syntax->parent->kind == syntax::SyntaxKind::ConcatenationExpression)
+        return {range.start(), {}};
+    return range;
+}
 
 void TemplateBuilder::collectConnRefs(const Expression& expr, EvalContext& ctx,
                                       std::vector<ConnRef>& out, uint64_t base,
@@ -235,6 +263,16 @@ void TemplateBuilder::registerChildren(Build& b, const Scope& scope, int32_t sco
                 }
                 c.kind = TplChild::Module;
                 c.groupKey = groupKey(cbody);
+                // Two aliases for the same layout can share analysis while
+                // retaining the type name passed at each instantiation.
+                if (&cbody != &inst.body &&
+                    std::ranges::any_of(cbody.getParameters(), [](const auto* p) {
+                        return p->symbol.kind == SymbolKind::TypeParameter;
+                    })) {
+                    auto actual = parameterPairs(inst.body);
+                    if (actual != groups.at(c.groupKey).paramPairs)
+                        c.parameterOverrides = std::move(actual);
+                }
                 c.loc = locator.locate(inst.location);
                 childOf.emplace(&inst, int32_t(b.t->children.size()));
                 childSyms.push_back(&inst);
@@ -292,8 +330,7 @@ void TemplateBuilder::registerChildren(Build& b, const Scope& scope, int32_t sco
     /// terminals, as written here in the parent.
 void TemplateBuilder::buildInstanceConns(Build& b, const InstanceSymbol& child, TplChild& c,
                                          const std::unordered_map<const Symbol*, int32_t>& childOf) {
-    auto& childBody = canonicalBodyOf(child);
-    Template& childT = templates[groupKey(childBody)];
+    Template& childT = templates.at(c.groupKey);
     // The child's OWN body, not the canonical one the template was built from:
     // getPortConnections() hands back port symbols belonging to this instance,
     // and when slang shares a canonical body those are different objects. The
@@ -313,7 +350,7 @@ void TemplateBuilder::buildInstanceConns(Build& b, const InstanceSymbol& child, 
             continue;
         const Expression* connExpr = conn->getExpression();
         const TplLoc at = connExpr
-                              ? locator.locate(connExpr->sourceRange.start(), instAt)
+                              ? locator.locate(connectionRange(conn->port, *connExpr), instAt)
                               : instAt;
         // By symbol, never by name. slang's expandMultiPortConn hands back
         // one PortConnection per MEMBER of a MultiPort, so `.p({hi, lo})`

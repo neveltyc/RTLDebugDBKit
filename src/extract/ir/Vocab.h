@@ -134,6 +134,17 @@ inline const char* word(CheckKind c) {
     SLANG_UNREACHABLE;
 }
 
+enum class SensitivityKind : uint8_t { None, Implicit, Explicit, Dynamic };
+inline const char* word(SensitivityKind k) {
+    switch (k) {
+        case SensitivityKind::None:     return "none";
+        case SensitivityKind::Implicit: return "implicit";
+        case SensitivityKind::Explicit: return "explicit";
+        case SensitivityKind::Dynamic:  return "dynamic";
+    }
+    SLANG_UNREACHABLE;
+}
+
 enum class EventKind : uint8_t { Sensitivity, Wait };
 inline const char* word(EventKind k) {
     return k == EventKind::Sensitivity ? "sensitivity" : "wait";

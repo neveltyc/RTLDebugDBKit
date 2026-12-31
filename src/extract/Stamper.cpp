@@ -27,6 +27,7 @@
 #include "extract/Ref.h"
 #include "extract/SymbolText.h"
 #include "extract/Template.h"
+#include "extract/TypeLayout.h"
 
 using namespace slang;
 using namespace slang::ast;
@@ -225,6 +226,7 @@ private:
             row.declarationKind = n.declKind;
             row.symbolRole = word(n.role);
             row.dataTypeId = n.dataTypeId;
+            row.typeLayoutId = n.typeLayoutId;
             row.width = n.width;
             row.isImplicit = n.isImplicit;
             row.fileId = n.loc.fileId;
@@ -243,6 +245,7 @@ private:
             row.terminalKind = word(tm.kind);
             row.direction = word(tm.direction);
             row.dataTypeId = tm.dataTypeId;
+            row.typeLayoutId = tm.typeLayoutId;
             row.width = tm.width;
             row.ordinal = int64_t(i);
             row.modport = tm.modport;
@@ -275,6 +278,7 @@ private:
             row.instId = instId;
             row.scopeNodeId = scopeNode[size_t(p.scope)];
             row.procedureKind = word(p.kind);
+            row.sensitivityKind = word(p.sensitivity);
             row.ordinal = int64_t(i);
             row.fileId = p.loc.fileId;
             row.line = p.loc.line;
@@ -308,6 +312,10 @@ private:
             row.fileId = br.loc.fileId;
             row.line = br.loc.line;
             row.column = br.loc.column;
+            row.condLine = br.condition.line;
+            row.condCol = br.condition.column;
+            row.condEndLine = br.condition.endLine;
+            row.condEndCol = br.condition.endCol;
             writer.addBranch(row);
         }
         for (size_t i = 0; i < t.branchLabels.size(); i++) {
@@ -381,6 +389,8 @@ private:
             row.fileId = s.loc.fileId;
             row.line = s.loc.line;
             row.column = s.loc.column;
+            row.endLine = s.loc.endLine;
+            row.endCol = s.loc.endCol;
             writer.addStmt(row);
         }
         stats.stmts += int64_t(t.stmts.size());
@@ -587,14 +597,14 @@ private:
         inst.id = nodeId;
         inst.moduleId = ct.moduleId;
         inst.parentInstId = parentInst;
-        inst.parameterSignature = ct.params;
+        const auto& params = c.parameterOverrides.empty() ? ct.paramPairs : c.parameterOverrides;
+        inst.parameterSignature = c.parameterOverrides.empty() ? ct.params : parameterText(params);
         inst.fileId = c.loc.fileId;
         inst.line = c.loc.line;
         inst.column = c.loc.column;
         writer.addInst(inst);
-        for (size_t pi = 0; pi < ct.paramPairs.size(); pi++)
-            writer.addInstParam({nodeId, int64_t(pi), ct.paramPairs[pi].first,
-                                 ct.paramPairs[pi].second});
+        for (size_t pi = 0; pi < params.size(); pi++)
+            writer.addInstParam({nodeId, int64_t(pi), params[pi].first, params[pi].second});
         stats.instances++;
 
         stampBody(ct, nodeId, std::move(ifaceBind));
@@ -635,6 +645,8 @@ private:
             row.fileId = conn.loc.fileId;
             row.line = conn.loc.line;
             row.column = conn.loc.column;
+            row.endLine = conn.loc.endLine;
+            row.endCol = conn.loc.endCol;
             row.constantReprId = conn.constantReprId;
             writer.addNetConn(row);
             stats.conns++;
@@ -780,6 +792,7 @@ private:
                 nrow.name = escapedSegment(vs.name);
                 nrow.declarationKind = declarationKindOf(vs);
                 nrow.dataTypeId = writer.internDataType(typeOf(vs));
+                nrow.typeLayoutId = typeLayoutOf(vs.getType(), writer);
                 if (const uint64_t w = bitWidthOf(vs))
                     nrow.width = static_cast<int64_t>(w);
                 nrow.isImplicit = vs.kind == SymbolKind::Net &&

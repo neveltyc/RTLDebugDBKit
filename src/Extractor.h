@@ -37,6 +37,9 @@ class AnalysisManager;
 
 namespace designdb {
 
+/// False when a distinct layout was skipped during elaboration.
+bool prepareTypeSpecializations(slang::ast::Compilation& compilation);
+
 struct Stats {
     int64_t modules = 0;      // source definitions
     int64_t instances = 0;    // inst rows (occurrences)
@@ -85,20 +88,6 @@ struct Stats {
     /// The (definition, parameters) groups pass 1 formed whose chosen body
     /// the analysis manager never analysed, so the template built from one
     /// holds no procedure at all.
-    ///
-    /// Non-zero on real designs -- 11 groups on veerwolf -- and it costs no
-    /// row. TemplateBuilder::collect() keys a group on `getCanonicalBody() ?:
-    /// body` but then descends `inst.body`, the NON-canonical one. For an
-    /// instance slang's cache folded onto an earlier body, that body was
-    /// never elaborated, so reaching its members() mints child instances of
-    /// its own with no canonical body set; their parameter text becomes a
-    /// group key that the canonical subtree does not produce, and no
-    /// analysed body is ever offered for it. Nothing is stamped from such a
-    /// group either, since every child key a template records comes from the
-    /// analysed body it was built from -- which is what makes it a note
-    /// rather than a warning. Reported because a template built and never
-    /// used is worth saying out loud, not because a query answers
-    /// differently.
     int64_t unanalysedBodies = 0;
     /// Occurrences stamped from such a template -- the case where the gap
     /// above would reach the rows. Every procedure of the module would be

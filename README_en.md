@@ -5,7 +5,7 @@
 <p>
   <img alt="Release" src="https://img.shields.io/github/v/release/neveltyc/RTLDebugDBKit?sort=semver&style=flat-square&color=3366cc">
   <img alt="CI" src="https://img.shields.io/github/actions/workflow/status/neveltyc/RTLDebugDBKit/ci.yml?branch=main&style=flat-square&label=CI">
-  <img alt="schema" src="https://img.shields.io/badge/schema-v23-3366cc?style=flat-square">
+  <img alt="schema" src="https://img.shields.io/badge/schema-v24-3366cc?style=flat-square">
   <img alt="slang" src="https://img.shields.io/badge/slang-v11.0-3366cc?style=flat-square">
   <img alt="license" src="https://img.shields.io/badge/license-BSD--3--Clause-3366cc?style=flat-square">
 </p>
@@ -110,7 +110,7 @@ sqlite3 -box design.db "SELECT * FROM v_db_info;"
 
 ## The database
 
-Tool version **0.3.2** uses database schema **23**.
+Tool version **0.4.0** uses database schema **24**.
 
 RTLDebugDBKit stores an **instance-level design**.
 
@@ -138,6 +138,7 @@ Drivers, loads, statements and dependencies all hang off a concrete instance.
 | Hierarchy | `v_tree_node` | instance / generate / primitive nodes |
 | Hierarchy | `v_node_path` | full hierarchical path |
 | Object | `v_net` | net / variable |
+| Object | `type_layout` / `type_member` | Array dimensions and struct/union member offsets |
 | Object | `v_term` | terminal |
 | Object | `v_term_map` | terminal to inside-instance object mapping |
 | Connection | `v_net_conn` | instance-boundary connection |
@@ -149,6 +150,7 @@ Drivers, loads, statements and dependencies all hang off a concrete instance.
 | Statement | `v_stmt` | RTL statement and source location |
 | Statement | `v_stmt_target` | statement write target |
 | Statement | `v_stmt_operand` | statement read operand |
+| Process | `v_proc` / `v_proc_write` | Process sensitivity and direct assignment targets |
 | Process | `v_proc_event` | event control |
 | Control | `v_branch` | `if` / `case` / loop |
 | Control | `branch_ref` | nets a branch condition reads |
@@ -272,13 +274,14 @@ FROM v_load WHERE signal_net_id = :net_id;
 
 ```sql
 -- Statement source location
-SELECT stmt_kind, src_path, src_line, src_col
+SELECT stmt_kind, src_path, src_line, src_col, end_line, end_col
 FROM v_stmt WHERE stmt_id = :stmt_id;
 ```
 
 ```sql
 -- Branches enclosing a statement
-SELECT b.depth, b.branch_kind, b.sense, b.src_path, b.src_line
+SELECT b.depth, b.branch_kind, b.sense, b.is_unreachable,
+       b.src_path, b.cond_line, b.cond_col, b.cond_end_line, b.cond_end_col
 FROM stmt s
 JOIN branch_ancestor a ON a.branch_id = s.branch_id
 JOIN v_branch b ON b.branch_id = a.ancestor_branch_id
@@ -312,11 +315,11 @@ The schema version:
 db_info.schema_version
 ```
 
-Schema v23 publishes **19 public `v_*` views**.
+Schema v24 publishes **21 public `v_*` views**.
 
 Prefer a view for ordinary queries. A few relations are exposed directly as
 public base tables:
-`net_dep` · `conn_arc` · `branch_ref` · `branch_ancestor` · `module` · `inst_param` · `expr_ref` · `prim`
+`net_dep` · `conn_arc` · `branch_ref` · `branch_ancestor` · `module` · `inst_param` · `expr_ref` · `prim` · `type_layout` · `type_member`
 
 > [!WARNING]
 > `v_conn_arc` and `v_constant_repr` are internal views outside the public query interface.
@@ -371,13 +374,13 @@ rtldbgdb-elab.log
 
 ## Performance
 
-Release build on macOS arm64, schema v23. Times are medians of five fresh exports.
+Release build on macOS arm64, schema v24. Times are medians of five fresh exports.
 
 | Design | Definitions | Instances | Nets | Statements | Dependencies | Connection arcs | Trace edges | Time | DB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| picorv32 | 1 | 1 | 225 | 744 | 3,373 | 0 | 3,373 | 0.03 s | 0.92 MiB |
-| tinyriscv | 26 | 43 | 870 | 1,567 | 5,248 | 451 | 5,699 | 0.04 s | 1.47 MiB |
-| VeeRwolf | 101 | 3,955 | 30,358 | 16,226 | 51,926 | 28,295 | 80,221 | 0.61 s | 19.95 MiB |
+| picorv32 | 1 | 1 | 225 | 744 | 3,373 | 0 | 3,373 | 0.04 s | 0.95 MiB |
+| tinyriscv | 26 | 43 | 870 | 1,567 | 5,248 | 451 | 5,699 | 0.06 s | 1.50 MiB |
+| VeeRwolf | 101 | 3,955 | 30,358 | 16,226 | 51,926 | 28,295 | 80,221 | 0.69 s | 20.34 MiB |
 
 ```bash
 # See per-phase timing

@@ -34,6 +34,7 @@
 #include "extract/SourceLocator.h"
 #include "extract/SymbolText.h"
 #include "extract/Template.h"
+#include "extract/TypeLayout.h"
 
 namespace designdb::detail {
 
@@ -97,6 +98,7 @@ public:
         net.name = std::move(rel);
         net.declKind = declarationKindOf(sym);
         net.dataTypeId = writer.internDataType(typeOf(sym));
+        net.typeLayoutId = typeLayoutOf(sym.getType(), writer);
         if (const uint64_t w = bitWidthOf(sym))
             net.width = static_cast<int64_t>(w);
         if (sym.kind == SymbolKind::Net)

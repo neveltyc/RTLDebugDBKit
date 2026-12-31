@@ -1,13 +1,8 @@
 // Copyright (c) 2026 neveltyc
 // released under the BSD 3-Clause License (see LICENSE)
 //
-// Pass 1: one template per (definition, parameter values) group.
-//
-// The group key is (definition, parameter values), not the body pointer: slang
-// shares a canonical body only sometimes, and only the canonical body has an
-// AnalyzedScope -- a non-canonical one would contribute no dataflow at all,
-// silently. Everything a group's occurrences have in common is read once here;
-// what differs per occurrence is the stamping pass's business.
+// Pass 1 builds a template from each group's analyzed specialization.
+// Pass 2 replays it for every occurrence with its own instance bindings.
 //
 // The interface is one function. The builder behind it is declared in
 // extract/TemplateBuilderImpl.h and defined across TemplateBuilder.cpp and

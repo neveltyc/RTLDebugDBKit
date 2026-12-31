@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -1192,7 +1193,7 @@ int main(int argc, char** argv) {
         // directory, so a header shadowed next to a source resolves as VCS
         // resolves it.
         sourceManager.setIncDirFirst(true);
-        const Bag optionBag = buildOptionBag(opt);
+        Bag optionBag = buildOptionBag(opt);
 
         // Both the parser and the analysis manager take a thread pool and
         // run serially without one, which is what they were doing: slang is
@@ -1206,10 +1207,6 @@ int main(int argc, char** argv) {
         if (!parseSources(opt, log, loader, optionBag, *pool, trees))
             return finished(log, opt, ExitBadInput);
 
-        ast::Compilation compilation(optionBag);
-        for (auto& tree : trees)
-            compilation.addSyntaxTree(tree);
-
         // Forces elaboration. `getRoot()` alone is not enough — the analysis
         // manager checks `isElaborated()`, which only getSemanticDiagnostics()
         // sets. The diagnostics are collected to be counted and, with --diag,
@@ -1222,6 +1219,24 @@ int main(int argc, char** argv) {
         // fragments are exported, so without this a malformed source produced a
         // database indistinguishable from a correct one, silently.
         Phase elab("elaborate", opt.timeReport);
+        std::optional<ast::Compilation> design;
+        auto elaborate = [&] {
+            design.emplace(optionBag);
+            for (auto& tree : trees)
+                design->addSyntaxTree(tree);
+            design->getAllDiagnostics();
+        };
+        elaborate();
+        if (!design->hasFatalErrors() && !designdb::prepareTypeSpecializations(*design)) {
+            // Only a full elaboration diagnoses generate branches hidden by
+            // type-equivalent cache hits. Reuse the parsed syntax trees.
+            optionBag.insertOrGet<ast::CompilationOptions>().flags |=
+                ast::CompilationFlags::DisableInstanceCaching;
+            elaborate();
+            if (!design->hasFatalErrors())
+                designdb::prepareTypeSpecializations(*design);
+        }
+        auto& compilation = *design;
         auto& diags = compilation.getAllDiagnostics();
         elab.stop();
         const DiagCounts counts = reportDiagnostics(opt, log, diags, sourceManager);
