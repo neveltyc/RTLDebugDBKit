@@ -7,6 +7,21 @@ carries its own integer, `db_info.schema_version`, which moves independently.
 
 ## [Unreleased]
 
+## [0.4.0] — 2026-12-31
+
+### Added
+
+* [Schema v24](doc/schema-history.md#v24) exposes array bounds, aggregate
+  member offsets, statement and connection ranges, branch predicates and
+  static unreachability. Re-export RTL for readers using this contract.
+* Query process sensitivity and direct procedural writes through `v_proc`
+  and `v_proc_write`.
+
+### Fixed
+
+* Keep distinct layouts and bit selections across parameter specializations.
+* Limit `force` and procedural `assign` to their own writes.
+
 ## [0.3.2] — 2026-12-28
 
 ### Changed

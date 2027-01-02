@@ -17,6 +17,8 @@
 
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 #include "DesignDb.h"
 #include "extract/SymbolText.h"
@@ -34,11 +36,38 @@ public:
     /// procedure's, so a statement slang gave no position still lands
     /// somewhere true rather than nowhere.
     TplLoc locate(slang::SourceLocation loc, const TplLoc& fallback = {}) {
-        if (!loc)
+        return locate(slang::SourceRange(loc, {}), fallback);
+    }
+
+    /// Keep the navigation point even when the source cannot be sliced.
+    TplLoc locate(slang::SourceRange range, const TplLoc& fallback = {}) {
+        if (!range.start())
             return fallback;
-        Where w = whereOf(loc, sourceManager);
-        noteFile(loc, w.file);
-        return TplLoc{writer.internFile(w.file), w.line, w.column};
+        Where w = whereOf(range.start(), sourceManager);
+        noteFile(range.start(), w.file);
+        TplLoc result{writer.internFile(w.file), w.line, w.column};
+        auto end = range.end();
+        if (!end || !w.line || !w.column)
+            return result;
+        const auto start = sourceManager.getFullyExpandedLoc(range.start());
+        // getFullyExpandedLoc maps both ends to the opening backtick.
+        // Climb the same expansion chain using exclusive ends instead.
+        while (sourceManager.isMacroLoc(end))
+            end = sourceManager.getExpansionRange(end).end();
+        if (start.buffer() != end.buffer() || end <= start ||
+            sourceManager.getRawFileName(start.buffer()) != w.file ||
+            sourceManager.getFileName(end) != w.file)
+            return result;
+        const auto line = sourceManager.getLineNumber(end);
+        const auto col = sourceManager.getColumnNumber(end);
+        const auto& starts = physicalLineStarts(start.buffer());
+        if (w.line <= starts.size() && line && line <= starts.size() &&
+            starts[w.line - 1] + w.column - 1 == start.offset() &&
+            starts[line - 1] + col - 1 == end.offset()) {
+            result.endLine = uint32_t(line);
+            result.endCol = uint32_t(col);
+        }
+        return result;
     }
 
     /// Every as-written spelling mapped to the absolute path the buffer really
@@ -48,20 +77,47 @@ public:
     }
 
 private:
+    // `line can remap numbers without changing the filename. slang's
+    // public line numbers are logical; validate against physical bytes.
+    const std::vector<size_t>& physicalLineStarts(slang::BufferID buffer) {
+        auto& starts = lineStarts[buffer.getId()];
+        if (starts.empty()) {
+            starts.push_back(0);
+            const auto text = sourceManager.getSourceText(buffer);
+            for (size_t i = 0; i < text.size(); i++) {
+                if (text[i] != '\n' && text[i] != '\r')
+                    continue;
+                if (i + 1 < text.size() && text[i] != text[i + 1] &&
+                    (text[i + 1] == '\n' || text[i + 1] == '\r'))
+                    i++;
+                starts.push_back(i + 1);
+            }
+        }
+        return starts;
+    }
+
     void noteFile(slang::SourceLocation loc, const std::string& asWritten) {
         if (!loc || asWritten.empty())
             return;
-        if (fileOrigins.count(asWritten))
+        if (physicalFiles.contains(asWritten))
             return;
-        auto path = sourceManager.getFullPath(
-            sourceManager.getFullyExpandedLoc(loc).buffer());
+        auto buffer = sourceManager.getFullyExpandedLoc(loc).buffer();
+        const auto& path = sourceManager.getFullPath(buffer);
         if (path.empty())
             return;
-        fileOrigins.emplace(asWritten, path.string());
+        // A logical filename in a `line directive can name a real input.
+        if (sourceManager.getRawFileName(buffer) == asWritten) {
+            fileOrigins[asWritten] = path.string();
+            physicalFiles.insert(asWritten);
+        }
+        else
+            fileOrigins.try_emplace(asWritten, path.string());
     }
 
     const slang::SourceManager& sourceManager;
     Writer& writer;
+    std::unordered_map<uint32_t, std::vector<size_t>> lineStarts;
+    std::unordered_set<std::string> physicalFiles;
     std::unordered_map<std::string, std::string> fileOrigins;
 };
 

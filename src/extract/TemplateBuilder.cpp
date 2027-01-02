@@ -12,24 +12,16 @@
 // Only buildProcedure drives it, so it stays out of the shared header and out
 // of TemplateBuilder_Conn.cpp.
 #include "extract/StatementWalker.h"
+#include "extract/TypeLayout.h"
 
 namespace designdb::detail {
 
     /// Groups every instance, writes the module rows, then builds each group's
     /// terminals and finally its full template.
 TemplateSet TemplateBuilder::run() {
-    // Pass 1: group every instance by what module it actually is, and
-    // pick one body per group to extract from. The group key is
-    // (definition, parameter values), not the body pointer: slang shares
-    // a canonical body only sometimes, and only the canonical body has
-    // an AnalyzedScope -- a non-canonical one would contribute no
-    // dataflow at all, silently.
     for (auto inst : compilation.getRoot().topInstances)
         collect(*inst);
 
-    // What pass 1 grouped, before any of it is walked. A group whose chosen
-    // body has no AnalyzedScope yields a template with no procedure in it;
-    // see designdb::Stats for why that happens and why no row moves.
     for (auto& [key, group] : groups) {
         if (!analysis.getAnalyzedScope(*group.body))
             stats.unanalysedBodies++;
@@ -47,7 +39,7 @@ TemplateSet TemplateBuilder::run() {
     // Then the full templates.
     for (auto& [key, group] : groups) {
         auto& t = templates[key];
-        t.moduleId = moduleIds[&group.body->getDefinition()];
+        t.moduleId = moduleIds.at(group.body->getDefinition().getSyntax());
         t.defName = std::string(group.body->getDefinition().name);
         t.params = group.params;
         t.paramPairs = group.paramPairs;
@@ -81,7 +73,7 @@ void TemplateBuilder::offer(Group& g, const InstanceBodySymbol& body) {
     /// component is length-prefixed, so a string parameter whose value holds
     /// a delimiter cannot alias a different split -- the old bare
     /// `name=value` join could.
-std::string TemplateBuilder::groupKey(const InstanceBodySymbol& body) const {
+std::string TemplateBuilder::groupKey(const InstanceBodySymbol& body) {
     auto& def = body.getDefinition();
     Where w = whereOf(def.location, sourceManager);
     std::string key;
@@ -97,6 +89,19 @@ std::string TemplateBuilder::groupKey(const InstanceBodySymbol& body) const {
     for (auto& [name, value] : parameterPairs(body)) {
         add(name);
         add(value);
+    }
+    // Interface bindings and type parameters can change layout without
+    // changing the signature. Number analyzed specializations in walk order.
+    // On a fatal hierarchy the repeated signature must still cut recursion.
+    if (!compilation.hasFatalErrors() &&
+        (body.hierarchyOverrideNode ||
+         def.getParentScope()->asSymbol().kind == SymbolKind::InstanceBody ||
+         hasSpecializedInterface(body) ||
+         std::ranges::any_of(body.getParameters(), [](const ParameterSymbolBase* p) {
+             return layoutParameter(*p) != nullptr;
+         }))) {
+        auto it = specializationIds.try_emplace(&body, specializationIds.size()).first;
+        add(std::to_string(it->second));
     }
     return key;
 }
@@ -121,17 +126,19 @@ void TemplateBuilder::collect(const InstanceSymbol& inst) {
     if (g.name.empty()) {
         g.name = std::string(body.getDefinition().name);
         g.paramPairs = parameterPairs(body);
-        g.params = parameterText(body);
+        g.params = parameterText(g.paramPairs);
     }
     offer(g, body);
     instanceGroup[&inst] = key;
+    if (&body != &inst.body && instanceGroup.contains(body.parentInstance))
+        return;
 
     // The instance itself is grouped either way -- it is a real occurrence
     // and its body is a real template. Only the descent is cut.
     detail::OnPath guard(onPath, key);
     if (!guard.entered())
         return;
-    forEachInstance(inst.body, [&](const InstanceSymbol& child) { collect(child); });
+    forEachInstance(body, [&](const InstanceSymbol& child) { collect(child); });
 }
 
     /// The port list of one group, as terminal templates. A MultiPort (a
@@ -210,6 +217,7 @@ void TemplateBuilder::buildTerms(Template& t, const InstanceBodySymbol& body) {
                 term.kind = TermKind::Signal;
                 term.direction = directionOf(p.direction);
                 term.dataTypeId = writer.internDataType(p.getType().toString());
+                term.typeLayoutId = layouts.intern(p.getType());
                 if (const uint64_t w = flattenedWidth(p.getType()))
                     term.width = static_cast<int64_t>(w);
                 break;
@@ -219,6 +227,7 @@ void TemplateBuilder::buildTerms(Template& t, const InstanceBodySymbol& body) {
                 term.kind = TermKind::Signal;
                 term.direction = directionOf(mp.direction);
                 term.dataTypeId = writer.internDataType(mp.getType().toString());
+                term.typeLayoutId = layouts.intern(mp.getType());
                 if (const uint64_t w = flattenedWidth(mp.getType()))
                     term.width = static_cast<int64_t>(w);
                 break;
@@ -733,7 +742,7 @@ bool TemplateBuilder::segsFromAncestry(const InstanceBodySymbol* stopBody,
 void TemplateBuilder::buildTemplate(Template& t, const InstanceBodySymbol& body) {
     // The index first: its constructor establishes scope 0, and nothing
     // below can name a net or a scope until it exists.
-    DeclIndex decl(t, body, body.getHierarchicalPath(), locator, writer);
+    DeclIndex decl(t, body, body.getHierarchicalPath(), locator, writer, layouts);
 
     // Checkers are not modelled. A CheckerInstanceSymbol is not an
     // InstanceSymbol, so the walk never reaches one and its whole
@@ -883,7 +892,39 @@ void TemplateBuilder::buildTermMaps(Build& b, const InstanceBodySymbol& body) {
     }
 }
 
-    // One procedure: its row, its sensitivity, and its statements.
+// A failed flow analysis leaves the same empty list as a valid initial
+// block. Only the None case requires checking the bound body.
+struct InvalidProcedure : ASTVisitor<InvalidProcedure, VisitFlags::AllGood | VisitFlags::Bad> {
+    bool found = false;
+    void handle(const InvalidStatement&) { found = true; }
+    void handle(const InvalidExpression&) { found = true; }
+    void handle(const InvalidTimingControl&) { found = true; }
+    void handle(const VariableDeclStatement& decl) { visitLocalInitializer(decl, *this); }
+};
+
+static std::optional<SensitivityKind> sensitivityOf(const AnalyzedProcedure& proc) {
+    auto& block = proc.analyzedSymbol->as<ProceduralBlockSymbol>();
+    if (block.isFromAssertion)
+        return std::nullopt;
+    using Kind = SensitivityList::Kind;
+    switch (proc.getSensitivityList().kind) {
+        case Kind::Implicit: return SensitivityKind::Implicit;
+        case Kind::Explicit: return SensitivityKind::Explicit;
+        case Kind::Dynamic:  return SensitivityKind::Dynamic;
+        case Kind::None:     break;
+    }
+    if (block.procedureKind == ProceduralBlockKind::AlwaysComb ||
+        block.procedureKind == ProceduralBlockKind::AlwaysLatch ||
+        (block.procedureKind == ProceduralBlockKind::AlwaysFF && proc.getTimingControls().empty()) ||
+        (proc.getInferredClock() && proc.getInferredClock()->bad()))
+        return std::nullopt;
+    InvalidProcedure invalid;
+    block.getBody().visit(invalid);
+    if (invalid.found)
+        return std::nullopt;
+    return SensitivityKind::None;
+}
+
 void TemplateBuilder::buildProcedure(Build& b, const Symbol& sym, const AnalyzedProcedure* proc) {
     const bool netInit = sym.kind == SymbolKind::Net;
     const bool isContinuous = netInit || sym.kind == SymbolKind::ContinuousAssign;
@@ -897,6 +938,7 @@ void TemplateBuilder::buildProcedure(Build& b, const Symbol& sym, const Analyzed
         construct = procedureWord(sym);
 
     int32_t procIdx = -1;
+    const TimingControl* timing = nullptr;
     if (!isContinuous) {
         TplProcedure p;
         p.scope = b.decl->scopeForSymbol(sym);
@@ -905,6 +947,8 @@ void TemplateBuilder::buildProcedure(Build& b, const Symbol& sym, const Analyzed
         // classified from the symbol rather than re-read out of the
         // construct word it also produced.
         p.kind = procKindOf(sym);
+        p.sensitivity = sensitivityOf(*proc);
+        timing = proc->getSensitivityList().timingControl;
         p.loc = procAt;
         procIdx = int32_t(b.t->procedures.size());
         b.t->procedures.push_back(std::move(p));
@@ -913,7 +957,6 @@ void TemplateBuilder::buildProcedure(Build& b, const Symbol& sym, const Analyzed
     b.curScope = b.decl->scopeForSymbol(sym);
     b.curStmt = -1;
 
-    const auto* timing = proc ? proc->getSensitivityList().timingControl : nullptr;
     // Sensitivity rows carry the procedure's location. An event whose
     // expression is not a plain net keeps net NULL and its reads land as
     // expr_ref role='event' on a synthetic event_control statement --
@@ -960,7 +1003,7 @@ void TemplateBuilder::buildProcedure(Build& b, const Symbol& sym, const Analyzed
         [&](const Expression* e, Edge edge, int64_t seq, SourceRange where) {
             if (procIdx < 0)
                 return;
-            const TplLoc at = locator.locate(where.start(), procAt);
+            const TplLoc at = locator.locate(where, procAt);
             const int32_t s = newStmt(b, StmtKind::EventControl, "wait",
                                       AssignKind::None, seq, std::string(), 0,
                                       at);
@@ -973,7 +1016,7 @@ void TemplateBuilder::buildProcedure(Build& b, const Symbol& sym, const Analyzed
             const std::vector<Ref>& writes, StmtKind stmtKind, RefRole role,
             bool writesAreReleased, const std::string& construct2,
             int64_t seq, int64_t dropped, SourceRange where) {
-            const TplLoc at = locator.locate(where.start(), procAt);
+            const TplLoc at = locator.locate(where, procAt);
             const int32_t s = newStmt(b, stmtKind, construct2,
                                       AssignKind::None, seq, std::string(),
                                       dropped, at);
@@ -1013,7 +1056,7 @@ void TemplateBuilder::buildProcedure(Build& b, const Symbol& sym, const Analyzed
                     if constexpr (std::is_same_v<T, AssignmentNode>) {
                         reached = true;
                         fileAssignment(b, n.targets, branches.chain(n.branch),
-                                       locator.locate(n.where.start(), procAt),
+                                       locator.locate(n.where, procAt),
                                        n.seq, n.blocking, n.dropped,
                                        n.inSubroutine, n.delay, isContinuous,
                                        n.constructWord ? n.constructWord
@@ -1100,7 +1143,12 @@ void TemplateBuilder::buildProcedure(Build& b, const Symbol& sym, const Analyzed
         const auto& net = sym.as<NetSymbol>();
         const auto& init = *net.getInitializer();
         Ref dst{&net, BitInterval::whole(), true};
-        walker.emitAssignmentLike(dst, init, SourceRange(sym.location, sym.location));
+        // The declarator owns the full initializer, including parentheses
+        // peeled off the bound expression and excluding any next declarator.
+        SourceRange where(sym.location, {});
+        if (auto* decl = net.getSyntax(); decl && decl->kind == syntax::SyntaxKind::Declarator)
+            where = decl->sourceRange();
+        walker.emitAssignmentLike(dst, init, where);
         init.visit(walker);
     }
     else if (sym.kind == SymbolKind::ProceduralBlock)
@@ -1130,6 +1178,14 @@ void TemplateBuilder::buildProcedure(Build& b, const Symbol& sym, const Analyzed
         row.proc = b.curProc;
         row.callSite = f.callSite;
         row.loc = locator.locate(f.where.start(), procAt);
+        // A condition in an included file cannot use the branch's file id.
+        if (f.condition.start() &&
+            sourceManager.getFullyExpandedLoc(f.condition.start()).buffer() ==
+                sourceManager.getFullyExpandedLoc(f.where.start()).buffer()) {
+            auto cond = locator.locate(f.condition);
+            if (cond.fileId == row.loc.fileId && cond.endLine)
+                row.condition = cond;
+        }
         const int32_t idx = int32_t(b.t->branches.size());
         b.t->branches.push_back(std::move(row));
         // The level's own reads. A level that gated at least one statement
@@ -1758,7 +1814,9 @@ void TemplateBuilder::buildNetAliases(Build& b, const InstanceBodySymbol& body) 
         auto refs = al.getNetReferences();
         if (refs.size() < 2)
             return;
-        const TplLoc at = locator.locate(al.location);
+        const auto* syntax = al.getSyntax();
+        const TplLoc at = locator.locate(SourceRange(al.location,
+            syntax ? syntax->sourceRange().end() : SourceLocation{}));
         b.curScope = b.decl->scopeForSymbol(al);
         const int32_t stmt = newStmt(b, StmtKind::Alias, "alias",
                                      AssignKind::None, /*seq=*/-1,
@@ -2048,7 +2106,8 @@ void TemplateBuilder::addHierRefIfOutward(Build& b, const Ref& r, EvalContext& e
 }
 
 void TemplateBuilder::internModuleRow(const DefinitionSymbol& def) {
-    if (moduleIds.count(&def))
+    // A nested definition has one syntax node and a symbol per enclosing scope.
+    if (moduleIds.count(def.getSyntax()))
         return;
     ModuleRow row;
     row.id = int64_t(moduleIds.size()) + 1;
@@ -2068,7 +2127,7 @@ void TemplateBuilder::internModuleRow(const DefinitionSymbol& def) {
     row.fileId = at.fileId;
     row.line = at.line;
     row.column = at.column;
-    moduleIds.emplace(&def, row.id);
+    moduleIds.emplace(def.getSyntax(), row.id);
     writer.addModule(row);
     stats.modules++;
 }

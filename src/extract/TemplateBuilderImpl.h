@@ -83,7 +83,8 @@ namespace designdb::detail {
 /// canonical body, and that shared one is what the analysis manager holds
 /// procedures for; `inst.body` is the occurrence's own and may have none.
 inline const InstanceBodySymbol& canonicalBodyOf(const InstanceSymbol& inst) {
-    return inst.getCanonicalBody() ? *inst.getCanonicalBody() : inst.body;
+    auto* cached = inst.getCanonicalBody();
+    return cached && !inst.body.getCompilation().hasFatalErrors() ? *cached : inst.body;
 }
 
 /// The instance body that DECLARES `sym` as one of its nets, or null.
@@ -269,7 +270,8 @@ private:
     /// component is length-prefixed, so a string parameter whose value holds
     /// a delimiter cannot alias a different split -- the old bare
     /// `name=value` join could.
-    std::string groupKey(const InstanceBodySymbol& body) const;
+    std::string groupKey(const InstanceBodySymbol& body);
+    std::unordered_map<const InstanceBodySymbol*, size_t> specializationIds;
 
     void collect(const InstanceSymbol& inst);
 
@@ -469,6 +471,7 @@ private:
     Compilation& compilation;
     AnalysisManager& analysis;
     Writer& writer;
+    TypeLayouts layouts{writer};
     SourceLocator& locator;
     Stats& stats;
     /// For whereOf and normalizedText, which read source text directly rather
@@ -477,7 +480,7 @@ private:
     std::map<std::string, Group> groups;
     std::unordered_map<const InstanceSymbol*, std::string> instanceGroup;
     std::map<std::string, Template> templates;
-    std::unordered_map<const DefinitionSymbol*, int64_t> moduleIds;
+    std::unordered_map<const syntax::SyntaxNode*, int64_t> moduleIds;
 };
 
 } // namespace designdb::detail

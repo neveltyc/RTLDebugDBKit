@@ -1,4 +1,4 @@
-// The stable query interface comprises nineteen views. v_conn_arc and
+// The stable query interface comprises twenty-one views. v_conn_arc and
 // v_constant_repr are internal.
 // Their existence, column sets and order, column semantics, NULL rules and
 // row granularity are what a consumer may rely on; changing any of those --
@@ -11,7 +11,7 @@
 //
 //   * A FACT view's row is one base-table row -- v_tree_node, v_net,
 //     v_term, v_term_map, v_net_conn, v_net_dep,
-//     v_stmt, v_stmt_target, v_stmt_operand, v_branch, v_call_site,
+//     v_stmt, v_stmt_target, v_stmt_operand, v_proc, v_proc_event, v_branch, v_call_site,
 //     v_hier_ref -- and the verifier checks count(view) == count(base). Every
 //     internal join is against a primary key, so nothing fans out;
 //     v_branch.labels is a scalar subquery, which likewise cannot.
@@ -128,7 +128,8 @@ SELECT
     sf.path           AS src_path,
     nt.line           AS src_line,
     nt.col            AS src_col,
-    nt.symbol_role    AS symbol_role
+    nt.symbol_role    AS symbol_role,
+    nt.type_layout_id AS type_layout_id
 FROM net nt
 JOIN inst i              ON i.id = nt.inst_id
 LEFT JOIN module m       ON m.id = i.module_id
@@ -155,7 +156,8 @@ SELECT
     f.path      AS file_path,
     sf.path     AS src_path,
     t.line      AS src_line,
-    t.col       AS src_col
+    t.col       AS src_col,
+    t.type_layout_id AS type_layout_id
 FROM term t
 JOIN inst i              ON i.id = t.inst_id
 LEFT JOIN module m       ON m.id = i.module_id
@@ -221,7 +223,9 @@ SELECT
     sf.path              AS src_path,
     c.line               AS src_line,
     c.col                AS src_col,
-    cv.const_value       AS const_value
+    cv.const_value       AS const_value,
+    c.end_line           AS src_end_line,
+    c.end_col            AS src_end_col
 FROM net_conn c
 LEFT JOIN v_constant_repr cv ON cv.id=c.constant_repr_id
 JOIN term t              ON t.id = c.term_id
@@ -996,7 +1000,9 @@ SELECT
     f.path                  AS file_path,
     sf.path                 AS src_path,
     s.line                  AS src_line,
-    s.col                   AS src_col
+    s.col                   AS src_col,
+    s.end_line              AS src_end_line,
+    s.end_col               AS src_end_col
 FROM stmt s
 JOIN inst i              ON i.id = s.inst_id
 LEFT JOIN module m       ON m.id = i.module_id
@@ -1066,11 +1072,84 @@ FROM assign_operand o
 JOIN net n ON n.id = o.net_id
 JOIN stmt s ON s.id = o.stmt_id;
 
--- One row per edge event a procedure triggers on or waits on: the
--- sensitivity list entries of its header (stmt_id NULL) and the waits its
--- statements make. The procedure's kind travels with it because the two
--- questions arrive together -- "which flops does this net clock" is
--- edge_kind beside proc_kind, and the statement views carry neither.
+-- Only explicit header events classify a procedure. An expression event
+-- counts even without a single net; a wait in the body never does.
+CREATE VIEW v_proc AS
+SELECT
+    p.id               AS proc_id,
+    p.inst_id          AS inst_id,
+    p.scope_node_id    AS scope_node_id,
+    p.proc_kind        AS proc_kind,
+    p.ordinal          AS ordinal,
+    p.sensitivity_kind AS sensitivity_kind,
+    CASE WHEN p.sensitivity_kind = 'explicit' THEN
+        CASE WHEN EXISTS (SELECT 1 FROM proc_event e
+                          WHERE e.proc_id = p.id AND e.event_kind = 'sensitivity'
+                            AND e.edge_kind IS NOT NULL)
+             THEN CASE WHEN EXISTS (SELECT 1 FROM proc_event e
+                                    WHERE e.proc_id = p.id AND e.event_kind = 'sensitivity'
+                                      AND e.edge_kind IS NULL)
+                       THEN 'mixed' ELSE 'edge' END
+             WHEN EXISTS (SELECT 1 FROM proc_event e
+                          WHERE e.proc_id = p.id AND e.event_kind = 'sensitivity'
+                            AND e.edge_kind IS NULL)
+             THEN 'level' END
+    END                AS trigger_kind,
+    f.path             AS file_path,
+    sf.path            AS src_path,
+    p.line             AS src_line,
+    p.col              AS src_col
+FROM proc p
+LEFT JOIN file f      ON f.id = p.file_id
+LEFT JOIN src_file sf ON sf.id = f.src_file_id;
+
+-- One direct assignment target per occurrence. Its data dependency belongs
+-- to the statement's own expansion (both NULL outside a call). A constant
+-- argument also has a data row, but in the callee's expansion. Copy-back
+-- has a procedure row or, for two outward ends, only a reference.
+CREATE VIEW v_proc_write AS
+SELECT
+    t.id           AS target_id,
+    CAST(NULL AS INTEGER) AS hier_ref_id,
+    t.stmt_id      AS stmt_id,
+    t.net_id       AS net_id,
+    t.lo           AS lo,
+    t.hi           AS hi,
+    t.is_exact     AS is_exact,
+    s.proc_id      AS proc_id,
+    p.proc_kind    AS proc_kind,
+    p.trigger_kind AS trigger_kind,
+    s.assign_kind  AS assign_kind,
+    s.construct    AS construct,
+    s.branch_id    AS branch_id,
+    s.call_site_id AS call_site_id,
+    p.inst_id      AS inst_id,
+    n.inst_id      AS net_inst_id,
+    n.name         AS net_name
+FROM stmt_target t
+JOIN stmt s   ON s.id = t.stmt_id
+JOIN v_proc p ON p.proc_id = s.proc_id
+JOIN net n    ON n.id = t.net_id
+WHERE s.stmt_kind = 'assignment'
+  AND EXISTS (SELECT 1 FROM net_dep d
+              WHERE d.stmt_target_id = t.id AND d.dep_kind = 'data'
+                AND d.call_site_id IS s.call_site_id)
+UNION ALL
+SELECT
+    CAST(NULL AS INTEGER), h.id, h.stmt_id, h.resolved_net_id, h.lo, h.hi, h.is_exact,
+    s.proc_id, p.proc_kind, p.trigger_kind, s.assign_kind, s.construct,
+    s.branch_id, s.call_site_id, p.inst_id, n.inst_id, n.name
+FROM hier_ref h
+JOIN stmt s   ON s.id = h.stmt_id
+JOIN v_proc p ON p.proc_id = s.proc_id
+JOIN net n    ON n.id = h.resolved_net_id
+WHERE s.stmt_kind = 'assignment'
+  AND h.access = 'write' AND h.resolved_net_id IS NOT NULL
+  AND EXISTS (SELECT 1 FROM net_dep d
+              WHERE d.tgt_hier_ref_id = h.id AND d.dep_kind = 'data'
+                AND d.call_site_id IS s.call_site_id);
+
+-- Header events have no statement. Waits belong to statements in the body.
 -- edge_kind is NULL for a level-sensitive event written explicitly;
 -- net_id is NULL when the event expression is not a plain net.
 CREATE VIEW v_proc_event AS
@@ -1258,7 +1337,14 @@ SELECT
     f.path             AS file_path,
     sf.path            AS src_path,
     b.line             AS src_line,
-    b.col              AS src_col
+    b.col              AS src_col,
+    b.cond_line        AS cond_line,
+    b.cond_col         AS cond_col,
+    b.cond_end_line    AS cond_end_line,
+    b.cond_end_col     AS cond_end_col,
+    EXISTS (SELECT 1 FROM branch_ancestor a
+            JOIN branch parent ON parent.id = a.ancestor_branch_id
+            WHERE a.branch_id = b.id AND parent.static_taken = 0) AS is_unreachable
 FROM branch b
 JOIN inst i           ON i.id = b.inst_id
 LEFT JOIN module m    ON m.id = i.module_id

@@ -101,6 +101,27 @@ CREATE TABLE file(
 -- per occurrence.
 CREATE TABLE data_type(id INTEGER PRIMARY KEY, text TEXT UNIQUE);
 
+-- Scalar leaves share a single row. Offsets are relative to the parent.
+CREATE TABLE type_layout(
+    id                     INTEGER PRIMARY KEY,
+    layout_kind            TEXT NOT NULL,
+    width                  INTEGER NOT NULL,
+    left_index             INTEGER,
+    right_index            INTEGER,
+    element_width          INTEGER,
+    element_type_layout_id INTEGER REFERENCES type_layout(id));
+
+CREATE TABLE type_member(
+    type_layout_id        INTEGER NOT NULL REFERENCES type_layout(id),
+    ordinal               INTEGER NOT NULL,
+    name                  TEXT NOT NULL,
+    lo                    INTEGER NOT NULL,
+    hi                    INTEGER NOT NULL,
+    data_type_id          INTEGER NOT NULL REFERENCES data_type(id),
+    member_type_layout_id INTEGER NOT NULL REFERENCES type_layout(id),
+    PRIMARY KEY(type_layout_id, ordinal),
+    UNIQUE(type_layout_id, name)) WITHOUT ROWID;
+
 -- One representation per bit pattern, or category for nonintegral constants.
 CREATE TABLE constant_repr(id INTEGER PRIMARY KEY, text TEXT NOT NULL);
 
@@ -153,8 +174,8 @@ CREATE TABLE tree_node(
 -- encodings equal.
 --
 -- `param_signature` is the elaborated parameter values, normalised, in
--- declaration order, localparams included. Extraction templates are grouped
--- by definition identity and these values; each occurrence gets fresh ids.
+-- declaration order, localparams included. The display signature alone
+-- cannot identify a specialization with type or interface bindings.
 CREATE TABLE inst(
     id                    INTEGER PRIMARY KEY REFERENCES tree_node(id),
     module_id             INTEGER REFERENCES module(id),
@@ -222,7 +243,8 @@ CREATE TABLE net(
     file_id          INTEGER REFERENCES file(id),
     line             INTEGER,
     col              INTEGER,
-    symbol_role      TEXT NOT NULL);
+    symbol_role      TEXT NOT NULL,
+    type_layout_id   INTEGER REFERENCES type_layout(id));
 
 -- One terminal: a port on an instance's boundary. The root instance's
 -- terminals are the design's top-level ports; a child's are the pins its
@@ -245,7 +267,8 @@ CREATE TABLE term(
     modport       TEXT,
     file_id       INTEGER REFERENCES file(id),
     line          INTEGER,
-    col           INTEGER);
+    col           INTEGER,
+    type_layout_id INTEGER REFERENCES type_layout(id));
 
 -- The INSIDE of a terminal: which nets of its own instance it stands for,
 -- one row per segment. An ANSI port is one whole-to-whole row; a non-ANSI
@@ -309,6 +332,8 @@ CREATE TABLE net_conn(
     line               INTEGER,
     col                INTEGER,
     constant_repr_id   INTEGER REFERENCES constant_repr(id),
+    end_line           INTEGER,
+    end_col            INTEGER,
     UNIQUE(term_id, ordinal));
 
 -- One directed, traversable crossing between nets on opposite sides of a
@@ -341,7 +366,8 @@ CREATE TABLE proc(
     ordinal        INTEGER NOT NULL,
     file_id        INTEGER REFERENCES file(id),
     line           INTEGER,
-    col            INTEGER);
+    col            INTEGER,
+    sensitivity_kind TEXT);
 
 -- One subroutine-body expansion. A task or function body is walked once per
 -- call site (its statements carry that call's gating and delay), and this is
@@ -455,7 +481,11 @@ CREATE TABLE branch(
     call_site_id     INTEGER REFERENCES call_site(id),
     file_id          INTEGER REFERENCES file(id),
     line             INTEGER,
-    col              INTEGER);
+    col              INTEGER,
+    cond_line        INTEGER,
+    cond_col         INTEGER,
+    cond_end_line    INTEGER,
+    cond_end_col     INTEGER);
 
 -- One label of a case item, in written order, evaluated. `value` is the
 -- elaborated constant in full precision -- the same normalisation
@@ -549,7 +579,9 @@ CREATE TABLE stmt(
     branch_id             INTEGER REFERENCES branch(id),
     file_id               INTEGER REFERENCES file(id),
     line                  INTEGER,
-    col                   INTEGER);
+    col                   INTEGER,
+    end_line              INTEGER,
+    end_col               INTEGER);
 
 -- One target reference of an assignment (LHS), in written order. A target
 -- whose net lies outside the instance is not here -- it is a `hier_ref`

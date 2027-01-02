@@ -48,10 +48,11 @@ module selfchain (input logic a, output logic b);
 endmodule
 
 // The never-returns case: two children, so the elaborated tree branches.
-// Both are cut, so both are counted -- three in this file altogether.
-module selffan (input logic a, output logic b);
+// Each child changes T once and passes the same local type spelling on.
+module selffan #(parameter type T = logic) (input logic a, output logic b);
+    typedef struct packed { logic bit_value; } word_t;
     logic m1, m2;
-    selffan u1 (.a(a), .b(m1));
-    selffan u2 (.a(a), .b(m2));
+    selffan #(word_t) u1 (.a(a), .b(m1));
+    selffan #(word_t) u2 (.a(a), .b(m2));
     assign b = m1 | m2;
 endmodule

@@ -45,16 +45,6 @@ constexpr const char* kMaterialize =
 // journal grows without bound.
 constexpr int64_t kBatch = 20000;
 
-/// Text is bound with SQLITE_STATIC, not SQLITE_TRANSIENT.
-///
-/// TRANSIENT asks SQLite to copy, which is a malloc, a strlen and a memcpy
-/// for every string of every row -- and these tables are mostly text
-/// columns repeated millions of times. STATIC only requires the buffer to
-/// outlive the step, and every caller here binds a member of a row struct
-/// held by const reference across the bind/step pair, so it does. The
-/// interning and provenance writers keep TRANSIENT: they run once per
-/// distinct string, not once per row, and some are handed a view whose
-/// owner they cannot see.
 void bindOptText(sqlite3_stmt* s, int i, const std::string& v) {
     if (v.empty())
         sqlite3_bind_null(s, i);
@@ -185,13 +175,19 @@ Writer::Writer(const std::string& path) {
         prepare("INSERT INTO prim(id, inst_id, prim_kind, def_name, file_id, line, col)"
                 " VALUES(?,?,?,?,?,?,?)",
                 &ins[InsPrimitive]);
+        prepare("INSERT INTO type_layout(id, layout_kind, width, left_index,"
+                " right_index, element_width, element_type_layout_id)"
+                " VALUES(?,?,?,?,?,?,?)", &ins[InsTypeLayout]);
+        prepare("INSERT INTO type_member(type_layout_id, ordinal, name, lo, hi,"
+                " data_type_id, member_type_layout_id)"
+                " VALUES(?,?,?,?,?,?,?)", &ins[InsTypeMember]);
         prepare("INSERT INTO net(id, inst_id, scope_node_id, name, decl_kind,"
-                " data_type_id, width, is_implicit, file_id, line, col, symbol_role)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                " data_type_id, width, is_implicit, file_id, line, col, symbol_role, type_layout_id)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 &ins[InsNet]);
         prepare("INSERT INTO term(id, inst_id, name, term_kind, direction,"
-                " data_type_id, width, ordinal, modport, file_id, line, col)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                " data_type_id, width, ordinal, modport, file_id, line, col, type_layout_id)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 &ins[InsTerm]);
         prepare("INSERT INTO term_map(id, term_id, ordinal, inner_net_id,"
                 " term_lo, term_hi, term_exact, inner_lo, inner_hi, inner_exact,"
@@ -200,18 +196,20 @@ Writer::Writer(const std::string& path) {
                 &ins[InsTermMap]);
         prepare("INSERT INTO net_conn(id, outer_net_id, term_id, ordinal, conn_kind,"
                 " outer_lo, outer_hi, outer_exact, term_lo, term_hi, term_exact,"
-                " map_exact, outer_intf_inst_id, outer_hier_ref_id, file_id, line, col, constant_repr_id)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " map_exact, outer_intf_inst_id, outer_hier_ref_id, file_id, line, col,"
+                " constant_repr_id, end_line, end_col)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 &ins[InsNetConn]);
         prepare("INSERT INTO proc(id, inst_id, scope_node_id, proc_kind,"
-                " ordinal, file_id, line, col)"
-                " VALUES(?,?,?,?,?,?,?,?)",
+                " ordinal, file_id, line, col, sensitivity_kind)"
+                " VALUES(?,?,?,?,?,?,?,?,?)",
                 &ins[InsProcedure]);
         prepare("INSERT INTO branch(id, inst_id, parent_branch_id, depth,"
                 " ordinal, branch_kind, sense, case_kind, check_kind,"
                 " static_taken, iter_net_id, iter_first, iter_step,"
-                " iter_count, proc_id, call_site_id, file_id, line, col)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " iter_count, proc_id, call_site_id, file_id, line, col,"
+                " cond_line, cond_col, cond_end_line, cond_end_col)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 &ins[InsBranch]);
         prepare("INSERT INTO branch_label(id, branch_id, ordinal, value)"
                 " VALUES(?,?,?,?)",
@@ -230,8 +228,8 @@ Writer::Writer(const std::string& path) {
         prepare("INSERT INTO stmt(id, inst_id, scope_node_id, proc_id, ordinal,"
                 " sequence, stmt_kind, construct, assign_kind, delay,"
                 " dropped_operand_count, call_site_id, branch_id,"
-                " file_id, line, col)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " file_id, line, col, end_line, end_col)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 &ins[InsStmt]);
         prepare("INSERT INTO stmt_target(id, stmt_id, ordinal, net_id, lo, hi, is_exact)"
                 " VALUES(?,?,?,?,?,?,?)",
@@ -436,6 +434,49 @@ int64_t Writer::internDataType(const std::string& text) {
     return internInto(db, dataTypeIds, "data_type", "text", text);
 }
 
+int64_t Writer::internTypeLayout(TypeLayoutRow row) {
+    // Child layouts are already interned, so equality includes the entire subtree.
+    auto [it, added] = layoutIds.try_emplace(std::move(row), int64_t(layoutIds.size()) + 1);
+    const auto& [layout, id] = *it;
+    if (!added)
+        return id;
+
+    auto* s = ins[InsTypeLayout];
+    sqlite3_reset(s);
+    sqlite3_bind_int64(s, 1, id);
+    sqlite3_bind_text(s, 2, layout.layoutKind.c_str(), -1, SQLITE_STATIC);
+    sqlite3_bind_int64(s, 3, layout.width);
+    if (layout.elementWidth) {
+        sqlite3_bind_int64(s, 4, *layout.leftIndex);
+        sqlite3_bind_int64(s, 5, *layout.rightIndex);
+        sqlite3_bind_int64(s, 6, *layout.elementWidth);
+    }
+    else {
+        sqlite3_bind_null(s, 4);
+        sqlite3_bind_null(s, 5);
+        sqlite3_bind_null(s, 6);
+    }
+    bindOptId(s, 7, layout.elementTypeLayoutId);
+    step(s);
+    bumped();
+
+    s = ins[InsTypeMember];
+    int64_t ordinal = 0;
+    for (const auto& m : layout.members) {
+        sqlite3_reset(s);
+        sqlite3_bind_int64(s, 1, id);
+        sqlite3_bind_int64(s, 2, ordinal++);
+        sqlite3_bind_text(s, 3, m.name.c_str(), -1, SQLITE_STATIC);
+        sqlite3_bind_int64(s, 4, m.lo);
+        sqlite3_bind_int64(s, 5, m.hi);
+        sqlite3_bind_int64(s, 6, m.dataTypeId);
+        bindOptId(s, 7, m.memberTypeLayoutId);
+        step(s);
+        bumped();
+    }
+    return id;
+}
+
 int64_t Writer::internConstant(const std::string& text) {
     return internInto(db, constantIds, "constant_repr", "text", text);
 }
@@ -525,6 +566,7 @@ void Writer::addNet(const NetRow& r) {
     bindOptWidth(s, 7, r.width);
     sqlite3_bind_int(s, 8, r.isImplicit ? 1 : 0);
     sqlite3_bind_text(s, 12, r.symbolRole, -1, SQLITE_STATIC);
+    bindOptId(s, 13, r.typeLayoutId);
     bindLoc(s, 9, r.fileId, r.line, r.column);
     step(s);
     bumped();
@@ -545,6 +587,7 @@ void Writer::addTerm(const TermRow& r) {
     sqlite3_bind_int64(s, 8, r.ordinal);
     bindOptText(s, 9, r.modport);
     bindLoc(s, 10, r.fileId, r.line, r.column);
+    bindOptId(s, 13, r.typeLayoutId);
     step(s);
     bumped();
 }
@@ -596,6 +639,8 @@ void Writer::addNetConn(const NetConnRow& r) {
     bindOptId(s, 14, r.hierRefId);
     bindLoc(s, 15, r.fileId, r.line, r.column);
     bindOptId(s, 18, r.constantReprId);
+    bindOptId(s, 19, r.endLine);
+    bindOptId(s, 20, r.endCol);
     step(s);
     bumped();
 }
@@ -610,6 +655,7 @@ void Writer::addProcedure(const ProcedureRow& r) {
                       SQLITE_STATIC);
     sqlite3_bind_int64(s, 5, r.ordinal);
     bindLoc(s, 6, r.fileId, r.line, r.column);
+    sqlite3_bind_text(s, 9, r.sensitivityKind, -1, SQLITE_STATIC);
     step(s);
     bumped();
 }
@@ -638,6 +684,8 @@ void Writer::addStmt(const StmtRow& r) {
     bindOptId(s, 12, r.callSiteId);
     bindOptId(s, 13, r.branchId);
     bindLoc(s, 14, r.fileId, r.line, r.column);
+    bindOptId(s, 17, r.endLine);
+    bindOptId(s, 18, r.endCol);
     step(s);
     bumped();
 }
@@ -678,6 +726,10 @@ void Writer::addBranch(const BranchRow& r) {
     bindOptId(s, 15, r.procedureId);
     bindOptId(s, 16, r.callSiteId);
     bindLoc(s, 17, r.fileId, r.line, r.column);
+    bindOptId(s, 20, r.condLine);
+    bindOptId(s, 21, r.condCol);
+    bindOptId(s, 22, r.condEndLine);
+    bindOptId(s, 23, r.condEndCol);
     step(s);
     bumped();
 }

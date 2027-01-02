@@ -73,6 +73,7 @@ struct BranchFrame {
     /// reads are in `refs` like any other.
     std::vector<std::optional<std::string>> labels;
     slang::SourceRange where;
+    slang::SourceRange condition;
     /// The call-site expansion this level was walked for, or -1 at module
     /// level. A subroutine body is walked once per call site, so its levels
     /// are per expansion exactly as its statements are -- and a level that

@@ -5,7 +5,9 @@
 
 #pragma once
 
+#include <compare>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <utility>
 #include <string>
@@ -26,7 +28,7 @@ namespace designdb {
 /// read it as though the layout held; no database is upgraded in place, so a
 /// bump means re-exporting the RTL. What each past bump changed is in
 /// doc/schema-history.md.
-inline constexpr int SchemaVersion = 23;
+inline constexpr int SchemaVersion = 24;
 
 /// Every id in these rows is assigned by the extractor, never by SQLite.
 /// The stamping pass computes cross-references between tables before any row
@@ -105,6 +107,24 @@ struct PrimitiveRow {
     uint32_t column = 0;
 };
 
+struct TypeMemberRow {
+    std::string name;
+    int64_t lo = 0;
+    int64_t hi = 0;
+    int64_t dataTypeId = 0;
+    int64_t memberTypeLayoutId = 0;
+    auto operator<=>(const TypeMemberRow&) const = default;
+};
+
+struct TypeLayoutRow {
+    std::string layoutKind;
+    int64_t width = 0;
+    std::optional<int64_t> leftIndex, rightIndex, elementWidth;
+    int64_t elementTypeLayoutId = 0;
+    std::vector<TypeMemberRow> members;
+    auto operator<=>(const TypeLayoutRow&) const = default;
+};
+
 /// One connectable object inside an instance: a net or a variable, subroutine
 /// formals and locals included (they are dependency endpoints, so they must be
 /// rows -- a name with no row cannot be referenced by id).
@@ -124,6 +144,7 @@ struct NetRow {
     int64_t fileId = 0;
     uint32_t line = 0;
     uint32_t column = 0;
+    int64_t typeLayoutId = 0;
 };
 
 /// One terminal of an instance: a port on its boundary. The root instance's
@@ -142,6 +163,7 @@ struct TermRow {
     int64_t fileId = 0;
     uint32_t line = 0;
     uint32_t column = 0;
+    int64_t typeLayoutId = 0;
 };
 
 /// One segment of a terminal's mapping onto nets inside its own instance.
@@ -175,6 +197,7 @@ struct NetConnRow {
     int64_t fileId = 0;
     uint32_t line = 0;
     uint32_t column = 0;
+    uint32_t endLine = 0, endCol = 0;
 };
 
 /// One procedure: an always/initial/final block. Task and function bodies get
@@ -188,6 +211,7 @@ struct ProcedureRow {
     int64_t fileId = 0;
     uint32_t line = 0;
     uint32_t column = 0;
+    const char* sensitivityKind = nullptr;
 };
 
 /// One statement, or one statement-level construct.
@@ -208,6 +232,7 @@ struct StmtRow {
     int64_t fileId = 0;
     uint32_t line = 0;
     uint32_t column = 0;
+    uint32_t endLine = 0, endCol = 0;
 };
 
 /// One level of the gating context a statement sits under.
@@ -232,6 +257,7 @@ struct BranchRow {
     uint32_t column = 0;
     int64_t procedureId = 0;      // the procedure it is inside; 0 = NULL
     int64_t callSiteId = 0;       // the expansion it was walked for; 0 = NULL
+    uint32_t condLine = 0, condCol = 0, condEndLine = 0, condEndCol = 0;
 };
 
 /// One label of a case item, evaluated.
@@ -421,6 +447,7 @@ public:
     ///
     /// Enum and packed-struct type text can be large and repeats per occurrence.
     int64_t internDataType(const std::string& text);
+    int64_t internTypeLayout(TypeLayoutRow row);
     int64_t internConstant(const std::string& text);
     int64_t internFile(const std::string& path);
 
@@ -467,13 +494,14 @@ private:
         InsBranchRef,
         InsBranchAncestor, InsCallSite, InsStmt,
         InsStmtTarget, InsAssignOperand, InsExprRef, InsProcEvent,
-        InsNetDep, InsHierRef,
+        InsNetDep, InsHierRef, InsTypeLayout, InsTypeMember,
         InsCount
     };
 
     sqlite3* db = nullptr;
     sqlite3_stmt* ins[InsCount] = {};
     std::unordered_map<std::string, int64_t> dataTypeIds;
+    std::map<TypeLayoutRow, int64_t> layoutIds;
     std::unordered_map<std::string, int64_t> constantIds;
     std::unordered_map<std::string, int64_t> fileIds;
     bool inTransaction = false;

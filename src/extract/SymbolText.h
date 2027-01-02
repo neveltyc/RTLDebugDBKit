@@ -23,6 +23,7 @@
 #include "slang/ast/expressions/AssertionExpr.h"
 #include "slang/ast/expressions/MiscExpressions.h"
 #include "slang/ast/symbols/BlockSymbols.h"
+#include "slang/ast/symbols/CompilationUnitSymbols.h"
 #include "slang/ast/symbols/InstanceSymbols.h"
 #include "slang/ast/symbols/MemberSymbols.h"
 #include "slang/ast/symbols/ParameterSymbols.h"
@@ -449,9 +450,9 @@ parameterPairs(const InstanceBodySymbol& body) {
 
 /// The signature is the pairs, joined -- one normalisation, two
 /// representations, and the verifier holds them equal per occurrence.
-inline std::string parameterText(const InstanceBodySymbol& body) {
+inline std::string parameterText(const std::vector<std::pair<std::string, std::string>>& pairs) {
     std::string out;
-    for (auto& [name, value] : parameterPairs(body)) {
+    for (auto& [name, value] : pairs) {
         if (!out.empty())
             out += ',';
         out += name;
@@ -575,6 +576,37 @@ inline void forEachOfKind(const Scope& scope, F&& fn) {
                 break;
         }
     }
+}
+
+// Equal aggregate values can have opposite array directions in type(P).
+inline const Type* layoutParameter(const ParameterSymbolBase& param) {
+    if (auto* p = param.symbol.as_if<TypeParameterSymbol>())
+        return &p->targetType.getType();
+    auto& type = param.symbol.as<ParameterSymbol>().getType();
+    return type.isAggregate() ? &type : nullptr;
+}
+
+// An interface can forward a type through another interface port even
+// when the intermediate interface declares no parameters of its own.
+inline bool hasSpecializedInterface(const InstanceBodySymbol& body) {
+    for (auto* p : body.getPortList()) {
+        auto* port = p ? p->as_if<InterfacePortSymbol>() : nullptr;
+        if (!port)
+            continue;
+        if (port->isGeneric || (port->interfaceDef && !port->interfaceDef->parameters.empty()))
+            return true;
+        auto* iface = port->getConnection().first;
+        while (iface && iface->kind == SymbolKind::InstanceArray) {
+            auto elems = iface->as<InstanceArraySymbol>().elements;
+            iface = elems.empty() ? nullptr : elems.front();
+        }
+        if (iface && iface->kind == SymbolKind::Instance) {
+            for (auto* inner : iface->as<InstanceSymbol>().body.getPortList())
+                if (inner && inner->kind == SymbolKind::InterfacePort)
+                    return true;
+        }
+    }
+    return false;
 }
 
 template<typename F>

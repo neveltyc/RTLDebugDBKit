@@ -15,7 +15,7 @@ cmake_minimum_required(VERSION 3.20)
 # system libsqlite3 compiles no C of our own and generates fine either way.
 project(
   rtl-designdb
-  VERSION 0.3.2
+  VERSION 0.4.0
   LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
@@ -90,6 +90,7 @@ add_executable(rtl-designdb
   src/Extractor.cpp
   src/extract/TemplateBuilder.cpp
   src/extract/TemplateBuilder_Conn.cpp
+  src/extract/TypeLayout.cpp
   src/extract/Stamper.cpp)
 
 target_include_directories(rtl-designdb PRIVATE src)

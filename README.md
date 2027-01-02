@@ -5,7 +5,7 @@
 <p>
   <img alt="Release" src="https://img.shields.io/github/v/release/neveltyc/RTLDebugDBKit?sort=semver&style=flat-square&color=3366cc">
   <img alt="CI" src="https://img.shields.io/github/actions/workflow/status/neveltyc/RTLDebugDBKit/ci.yml?branch=main&style=flat-square&label=CI">
-  <img alt="schema" src="https://img.shields.io/badge/schema-v23-3366cc?style=flat-square">
+  <img alt="schema" src="https://img.shields.io/badge/schema-v24-3366cc?style=flat-square">
   <img alt="slang" src="https://img.shields.io/badge/slang-v11.0-3366cc?style=flat-square">
   <img alt="license" src="https://img.shields.io/badge/license-BSD--3--Clause-3366cc?style=flat-square">
 </p>
@@ -104,7 +104,7 @@ sqlite3 -box design.db "SELECT * FROM v_db_info;"
 
 ## 数据库
 
-工具版本 **0.3.2**，数据库 schema 版本 **23**。
+工具版本 **0.4.0**，数据库 schema 版本 **24**。
 
 RTLDebugDBKit 保存的是 **instance-level design**。
 
@@ -131,6 +131,7 @@ driver、load、statement 和 dependency 都落在具体 instance 上。
 | Hierarchy | `v_tree_node` | instance、generate、primitive 等节点 |
 | Hierarchy | `v_node_path` | 完整 hierarchical path |
 | Object | `v_net` | net / variable |
+| Object | `type_layout` / `type_member` | 数组各维下标与 struct / union 成员位区间 |
 | Object | `v_term` | terminal |
 | Object | `v_term_map` | terminal 与实例内部对象的映射 |
 | Connection | `v_net_conn` | instance boundary 连接 |
@@ -142,6 +143,7 @@ driver、load、statement 和 dependency 都落在具体 instance 上。
 | Statement | `v_stmt` | RTL statement 和源码位置 |
 | Statement | `v_stmt_target` | statement 写入对象 |
 | Statement | `v_stmt_operand` | statement 读取对象 |
+| Process | `v_proc` / `v_proc_write` | 过程敏感类型与直接赋值目标 |
 | Process | `v_proc_event` | event control |
 | Control | `v_branch` | `if` / `case` / loop |
 | Control | `branch_ref` | branch condition 读取的 net |
@@ -163,6 +165,8 @@ driver、load、statement 和 dependency 都落在具体 instance 上。
 | `src_line`, `src_col` | 源码位置 |
 | `width` | 位宽 |
 | `symbol_role` | net 或变量的声明角色 |
+| `type_layout_id` | 指向位布局。标量共用 `scalar` 叶节点，NULL 表示没有完整布局 |
+| `sensitivity_kind` | 过程敏感类型。`none` 表示无有效敏感列表，分析失败或独立断言为 NULL |
 | `enclosing_branch_id` | 调用发生时所在的最内层分支 |
 | `const_value` | `v_net_dep` 和 `v_net_conn` 中的完整四态整数位串。非整数常量仍标为 `constant`，位串为 NULL |
 | `*_kind` | 对象或关系类型 |
@@ -261,13 +265,14 @@ FROM v_load WHERE signal_net_id = :net_id;
 
 ```sql
 -- 查 statement 源码位置
-SELECT stmt_kind, src_path, src_line, src_col
+SELECT stmt_kind, src_path, src_line, src_col, src_end_line, src_end_col
 FROM v_stmt WHERE stmt_id = :stmt_id;
 ```
 
 ```sql
 -- 查 statement 外层 branch
-SELECT b.depth, b.branch_kind, b.sense, b.src_path, b.src_line
+SELECT b.depth, b.branch_kind, b.sense, b.is_unreachable,
+       b.src_path, b.cond_line, b.cond_col, b.cond_end_line, b.cond_end_col
 FROM stmt s
 JOIN branch_ancestor a ON a.branch_id = s.branch_id
 JOIN v_branch b ON b.branch_id = a.ancestor_branch_id
@@ -301,10 +306,10 @@ Schema version：
 db_info.schema_version
 ```
 
-当前 schema v23 有 **19 个公开 `v_*` view**。
+当前 schema v24 有 **21 个公开 `v_*` view**。
 
 常规查询优先使用 view。部分关系直接通过公开基表提供：
-`net_dep` · `conn_arc` · `branch_ref` · `branch_ancestor` · `module` · `inst_param` · `expr_ref` · `prim`
+`net_dep` · `conn_arc` · `branch_ref` · `branch_ancestor` · `module` · `inst_param` · `expr_ref` · `prim` · `type_layout` · `type_member`
 
 > [!WARNING]
 > `v_conn_arc` 和 `v_constant_repr` 是内部 view，不属于公开查询接口。
@@ -358,13 +363,13 @@ rtldbgdb-elab.log
 
 ## 性能
 
-macOS arm64 上的 Release 构建，schema v23。耗时取 5 次独立导出的中位数。
+macOS arm64 上的 Release 构建，schema v24。耗时取 5 次独立导出的中位数。
 
 | 设计 | 定义 | 实例 | 网 | 语句 | 依赖 | Connection arcs | Trace edges | 耗时 | 数据库 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| picorv32 | 1 | 1 | 225 | 744 | 3,373 | 0 | 3,373 | 0.03 s | 0.92 MiB |
-| tinyriscv | 26 | 43 | 870 | 1,567 | 5,248 | 451 | 5,699 | 0.04 s | 1.47 MiB |
-| VeeRwolf | 101 | 3,955 | 30,358 | 16,226 | 51,926 | 28,295 | 80,221 | 0.61 s | 19.95 MiB |
+| picorv32 | 1 | 1 | 225 | 744 | 3,373 | 0 | 3,373 | 0.02 s | 0.95 MiB |
+| tinyriscv | 26 | 43 | 870 | 1,567 | 5,248 | 451 | 5,699 | 0.03 s | 1.50 MiB |
+| VeeRwolf | 101 | 3,955 | 30,358 | 16,226 | 51,926 | 28,295 | 80,221 | 0.35 s | 20.35 MiB |
 
 ```bash
 # 查看各阶段耗时
