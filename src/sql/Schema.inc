@@ -633,11 +633,6 @@ CREATE TABLE expr_ref(
     is_exact  INTEGER NOT NULL CHECK(is_exact IN (0,1)),
     UNIQUE(stmt_id, ordinal));
 
--- One edge event a procedure triggers on or waits on. All of them, because
--- an event list has no order and recording "the first" records how the
--- author arranged the list. Which is the clock is deliberately not decided
--- here.
---
 -- event_kind='sensitivity' rows belong to the procedure header (stmt_id
 -- NULL); event_kind='wait' rows are statement-level controls reached during
 -- execution (stmt_id set). net_id is NULL when the event expression is not

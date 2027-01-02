@@ -7,7 +7,7 @@ carries its own integer, `db_info.schema_version`, which moves independently.
 
 ## [Unreleased]
 
-## [0.4.0] — 2026-12-31
+## [0.4.0] — 2027-01-02
 
 ### Added
 

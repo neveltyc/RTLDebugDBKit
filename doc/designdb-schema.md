@@ -79,11 +79,11 @@ flowchart LR
   conn_arc[conn_arc]
   hier_ref[hier_ref]
 
-  file --> src_file
-  module --> file
-  tree_node --> tree_node
+  file -.-> src_file
+  module -.-> file
+  tree_node -.-> tree_node
   inst -.->|module_id| module
-  inst -->|parent_inst_id| inst
+  inst -.->|parent_inst_id| inst
   inst_param --> inst
   inst ==>|id| tree_node
   prim ==>|id| tree_node
@@ -96,7 +96,7 @@ flowchart LR
   term -.-> type_layout
   type_layout -.->|element| type_layout
   type_member -->|owner| type_layout
-  type_member -.->|member| type_layout
+  type_member -->|member| type_layout
   type_member --> data_type
   term --> inst
   term_map -->|term_id| term
@@ -104,7 +104,7 @@ flowchart LR
   net_conn -.-> constant_repr
   net_dep -.-> constant_repr
   net_conn -->|term_id| term
-  net_conn -->|outer_net_id| net
+  net_conn -.->|outer_net_id| net
   net_conn -.->|outer_hier_ref_id| hier_ref
 
   proc --> inst
@@ -179,7 +179,7 @@ does not apply to); solid edges are always present.
 | | `stmt_target` | one statement's target reference (LHS, release, system write) | `stmt_id → stmt`, `net_id → net` |
 | | `assign_operand` | one assignment right-hand-side reference | `stmt_id → stmt`, `net_id → net` |
 | | `expr_ref` | one non-operand read of a statement, classified by role | `stmt_id → stmt`, `net_id → net` |
-| | `proc_event` | one edge event triggered or waited on | `proc_id → proc`, `stmt_id → stmt`, `net_id → net` |
+| | `proc_event` | one sensitivity or wait event | `proc_id → proc`, `stmt_id → stmt`, `net_id → net` |
 | dataflow | `net_dep` | one net-to-net dependency occurrence | `src_net_id`/`tgt_net_id → net`, `stmt_id → stmt`, `branch_id → branch`, `prim_id → prim`, `call_site_id → call_site`, `assign_operand_id`, `stmt_target_id`, `expr_ref_id`, `src_hier_ref_id`/`tgt_hier_ref_id → hier_ref`, `constant_repr_id → constant_repr` |
 | | `conn_arc` | one directed, traversable terminal crossing | `src_net_id`/`dst_net_id → net`, `conn_id → net_conn`, `term_map_id → term_map` |
 | boundary | `hier_ref` | one reference that leaves its instance | `inst_id → inst`, `stmt_id → stmt`, `branch_id → branch`, `resolved_net_id → net` |
@@ -1261,14 +1261,9 @@ is_exact, file_path, src_path, src_line, src_col`. At most one of `stmt_id`
 and `branch_id` is set: a statement's reference belongs to the statement, a
 condition's to the level that reads it, and a connection reference
 (`access='connect'`) to neither — it is reached through the `net_conn` row
-that names it. The target of the four
-`hier_ref` ids the other views publish — `v_net_dep`'s
-`src_hier_ref_id`/`tgt_hier_ref_id`, `v_net_conn`'s `outer_hier_ref_id`,
-`v_net_attachment`'s `hier_ref_id`. `ref_path` rather than `path` because
-this view spells three different things *path*: the reference, the file as
-the filelist wrote it, and the file slang read. `resolved_*` are NULL when
-the reference did not resolve here, never a fabricated object;
-`resolved_inst_id` and `resolved_net_name` are the resolved net's own
+that names it. `ref_path` names the RTL reference. An unresolved reference
+has NULL `resolved_*` fields. `resolved_inst_id` and `resolved_net_name`
+come from the resolved net's own
 instance and name, so all three are non-NULL exactly together. A point
 query by `resolved_net_id` seeks — "who names this net from outside" is an
 access path, not a scan.
